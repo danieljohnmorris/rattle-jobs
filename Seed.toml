@@ -1,0 +1,12 @@
+[seed]
+name = "rattle_jobs"
+version = "0.1.0"
+edition = "2026"
+kind = "lib"
+description = "River/Oban-style transactional background job queue in pure Rattle with built-in backoff, dedup, snooze, lease heartbeat, crash rescue, periodic cron tick dedup, and AnTT-proved lifecycle FSM."
+license = "Apache-2.0"
+repository = "https://github.com/danieljohnmorris/rattle-jobs"
+keywords = ["jobs", "queue", "background", "backoff", "cron", "postgres", "sqlite", "antt"]
+
+[toolchain]
+rattle = "0.1.0"

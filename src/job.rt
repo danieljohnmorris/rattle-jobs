@@ -1,0 +1,195 @@
+// Copyright 2026 Daniel Morris
+// SPDX-License-Identifier: Apache-2.0
+
+//! Job lifecycle states, options, outcomes, errors, and AnTT-proved FSM laws (`full_spec`).
+
+pub const STATE_AVAILABLE: u8 = 0;
+pub const STATE_SCHEDULED: u8 = 1;
+pub const STATE_RUNNING: u8 = 2;
+pub const STATE_COMPLETED: u8 = 3;
+pub const STATE_RETRYABLE: u8 = 4;
+pub const STATE_DISCARDED: u8 = 5;
+pub const STATE_CANCELLED: u8 = 6;
+
+pub const MAX_ATTEMPTS_LIMIT: u32 = 10_000;
+
+#[total]
+pub fn is_terminal(state: u8) -> bool
+    ensures exact { result ≡ specs.is_terminal state }
+{
+    state == STATE_COMPLETED || state == STATE_DISCARDED || state == STATE_CANCELLED
+}
+
+#[total]
+pub fn can_claim(state: u8, scheduled_at_ns: u64, now_ns: u64) -> bool
+    ensures exact { result ≡ specs.can_claim state scheduled_at_ns now_ns }
+{
+    let runnable = state == STATE_AVAILABLE || state == STATE_SCHEDULED || state == STATE_RETRYABLE;
+    runnable && now_ns >= scheduled_at_ns
+}
+
+#[total]
+pub fn next_state_on_fail(attempt: u32, max_attempts: u32) -> u8
+    ensures exact { result ≡ specs.next_state_on_fail attempt max_attempts }
+{
+    if attempt < max_attempts { STATE_RETRYABLE } else { STATE_DISCARDED }
+}
+
+#[total]
+pub fn valid_max_attempts(max_attempts: u32) -> bool
+    ensures exact { result ≡ specs.valid_max_attempts max_attempts }
+{
+    max_attempts >= 1 && max_attempts <= MAX_ATTEMPTS_LIMIT
+}
+
+#[total]
+pub fn fencing_ok(state: u8, expected_gen: u64, current_gen: u64) -> bool
+    ensures exact { result ≡ specs.fencing_ok state expected_gen current_gen }
+{
+    state == STATE_RUNNING && expected_gen == current_gen
+}
+
+#[total]
+pub fn is_lease_expired(state: u8, lease_until_ns: u64, now_ns: u64) -> bool
+    ensures exact { result ≡ specs.is_lease_expired state lease_until_ns now_ns }
+{
+    state == STATE_RUNNING && now_ns >= lease_until_ns
+}
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum JobState {
+    Available,
+    Scheduled,
+    Running,
+    Completed,
+    Retryable,
+    Discarded,
+    Cancelled,
+}
+
+impl JobState {
+    #[total]
+    pub fn as_code(self) -> u8 {
+        match self {
+            JobState::Available => STATE_AVAILABLE,
+            JobState::Scheduled => STATE_SCHEDULED,
+            JobState::Running => STATE_RUNNING,
+            JobState::Completed => STATE_COMPLETED,
+            JobState::Retryable => STATE_RETRYABLE,
+            JobState::Discarded => STATE_DISCARDED,
+            JobState::Cancelled => STATE_CANCELLED,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            JobState::Available => "available",
+            JobState::Scheduled => "scheduled",
+            JobState::Running => "running",
+            JobState::Completed => "completed",
+            JobState::Retryable => "retryable",
+            JobState::Discarded => "discarded",
+            JobState::Cancelled => "cancelled",
+        }
+    }
+
+    #[total]
+    pub fn is_terminal(self) -> bool {
+        is_terminal(self.as_code())
+    }
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub enum JobError {
+    InvalidConfig(String),
+    InvalidDuration(String),
+    InvalidState(String),
+    NotFound(u64),
+    StaleClaim(u64),
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub enum Outcome {
+    Ok,
+    Retry(String),
+    Discard(String),
+    Snooze(u64),
+    Cancel(String),
+}
+
+#[derive(Clone, Drop)]
+pub struct UniqueOptions {
+    pub period_ns: u64,
+    pub by_args: bool,
+    pub by_queue: bool,
+}
+
+impl UniqueOptions {
+    pub fn default_for(period_ns: u64) -> UniqueOptions {
+        UniqueOptions { period_ns, by_args: true, by_queue: true }
+    }
+}
+
+#[derive(Clone, Drop)]
+pub struct InsertOptions {
+    pub queue: String,
+    pub priority: i32,
+    pub max_attempts: u32,
+    pub scheduled_at_ns: Option<u64>,
+    pub unique: Option<UniqueOptions>,
+}
+
+impl InsertOptions {
+    pub fn default() -> InsertOptions {
+        InsertOptions {
+            queue: String::from("default"),
+            priority: 0,
+            max_attempts: 25,
+            scheduled_at_ns: None,
+            unique: None,
+        }
+    }
+}
+
+#[derive(Clone, Drop)]
+pub struct Job {
+    pub id: u64,
+    pub kind: String,
+    pub queue: String,
+    pub args_json: String,
+    pub state: JobState,
+    pub priority: i32,
+    pub attempt: u32,
+    pub max_attempts: u32,
+    pub claim_generation: u64,
+    pub snooze_count: u32,
+    pub scheduled_at_ns: u64,
+    pub created_at_ns: u64,
+    pub lease_until_ns: Option<u64>,
+    pub worker_id: Option<String>,
+    pub unique_key: Option<u64>,
+    pub unique_until_ns: Option<u64>,
+    pub last_error: Option<String>,
+}
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct InsertResult {
+    pub id: u64,
+    pub unique_skipped: bool,
+}
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct WorkerStats {
+    pub claimed: u64,
+    pub completed: u64,
+    pub retried: u64,
+    pub discarded: u64,
+    pub snoozed: u64,
+    pub cancelled: u64,
+}
+
+impl WorkerStats {
+    pub fn zero() -> WorkerStats {
+        WorkerStats { claimed: 0, completed: 0, retried: 0, discarded: 0, snoozed: 0, cancelled: 0 }
+    }
+}

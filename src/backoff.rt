@@ -1,0 +1,94 @@
+// Copyright 2026 Daniel Morris
+// SPDX-License-Identifier: Apache-2.0
+
+//! Built-in retry backoff policies (Fixed + Exponential + capping + deterministic full jitter).
+//! Fills the 0-seed `backoff` gap on `maraca.dev` with AnTT-proved validation bounds.
+
+use crate::job::JobError;
+
+/// Maximum allowed backoff delay: 365 days in nanoseconds.
+pub const MAX_BACKOFF_NS: u64 = 31_536_000_000_000_000;
+
+#[total]
+pub fn valid_fixed_backoff(delay_ns: u64) -> bool
+    ensures exact { result ≡ specs.valid_fixed_backoff delay_ns }
+{
+    delay_ns <= MAX_BACKOFF_NS
+}
+
+#[total]
+pub fn valid_exp_backoff(base_ns: u64, max_ns: u64) -> bool
+    ensures exact { result ≡ specs.valid_exp_backoff base_ns max_ns }
+{
+    base_ns > 0 && max_ns >= base_ns && max_ns <= MAX_BACKOFF_NS
+}
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum BackoffPolicy {
+    Fixed(u64),
+    Exponential {
+        base_ns: u64,
+        max_ns: u64,
+        jitter_seed: u64,
+    },
+}
+
+impl BackoffPolicy {
+    pub fn default() -> BackoffPolicy {
+        BackoffPolicy::Exponential {
+            base_ns: 1_000_000_000,       // 1s
+            max_ns: 3_600_000_000_000,    // 1h
+            jitter_seed: 0x9e37_79b9_7f4a_7c15,
+        }
+    }
+
+    #[partial]
+    pub fn validate(self) -> Result<(), JobError> {
+        match self {
+            BackoffPolicy::Fixed(d) => {
+                if !valid_fixed_backoff(d) {
+                    return Err(JobError::InvalidDuration(String::from("fixed backoff exceeds MAX_BACKOFF_NS")));
+                }
+                Ok(())
+            }
+            BackoffPolicy::Exponential { base_ns, max_ns, .. } => {
+                if !valid_exp_backoff(base_ns, max_ns) {
+                    return Err(JobError::InvalidConfig(String::from("invalid exponential backoff bounds")));
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// SplitMix64 mixer for deterministic jitter and uniqueness hashing.
+#[total]
+pub fn mix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+/// Compute 1-indexed retry delay in nanoseconds, always bounded by `MAX_BACKOFF_NS`.
+#[partial]
+pub fn compute_retry_delay_ns(policy: BackoffPolicy, attempt: u32, job_id: u64) -> Result<u64, JobError> {
+    policy.validate()?;
+    let step: u32 = if attempt <= 1 { 0 } else { attempt - 1 };
+    match policy {
+        BackoffPolicy::Fixed(d) => Ok(d),
+        BackoffPolicy::Exponential { base_ns, max_ns, jitter_seed } => {
+            let mut ceiling = base_ns;
+            let mut s: u32 = 0;
+            while s < step && ceiling < max_ns {
+                ceiling = ceiling.saturating_mul(2);
+                if ceiling > max_ns { ceiling = max_ns; }
+                s = s.saturating_add(1);
+            }
+            if ceiling > max_ns { ceiling = max_ns; }
+            let word = mix64(jitter_seed ^ job_id ^ mix64(step as u64));
+            let range = ceiling.saturating_add(1);
+            Ok(if range == 0 { 0 } else { word % range })
+        }
+    }
+}

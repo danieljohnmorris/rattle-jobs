@@ -1,0 +1,26 @@
+// Copyright 2026 Daniel Morris
+// SPDX-License-Identifier: Apache-2.0
+use rattle_jobs::{BackoffPolicy, InsertOptions, MemoryStore, Outcome};
+use std::time::Instant;
+
+#[partial]
+#[unconfined]
+fn main() {
+    let mut store = MemoryStore::new();
+    let opts = InsertOptions::default();
+    let n: u64 = 1_000;
+    let t0 = Instant::now();
+    let mut i: u64 = 0;
+    while i < n {
+        let _ = store.insert("noop", "{}", &opts, i);
+        i = i.saturating_add(1);
+    }
+    let handler = |_j: &rattle_jobs::Job| Outcome::Ok;
+    let stats = match store.drain_queue("default", "bench-w", 10_000, BackoffPolicy::Fixed(10), n, n, &handler) {
+        Ok(s) => s,
+        Err(_) => panic!("drain_queue failed"),
+    };
+    assert_eq!(stats.completed, n);
+    let ns = (t0.elapsed().as_nanos() as u64) / n;
+    println!("BENCH jobs_memory_enqueue_drain {}", if ns == 0 { 1 } else { ns });
+}

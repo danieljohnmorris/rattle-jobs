@@ -1,0 +1,66 @@
+-- Copyright 2026 Daniel Morris
+-- SPDX-License-Identifier: Apache-2.0
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use Bool, true, false, ◌≡◌, ◌<◌, ◌≤◌, ◌+◌, cond, eqb, ltb, ◌&&◌, ◌||◌
+
+-- Job lifecycle states:
+-- 0 = Available, 1 = Scheduled, 2 = Running, 3 = Completed,
+-- 4 = Retryable, 5 = Discarded, 6 = Cancelled
+abbrev pub STATE_AVAILABLE : ℕ
+STATE_AVAILABLE = 0
+abbrev pub STATE_SCHEDULED : ℕ
+STATE_SCHEDULED = 1
+abbrev pub STATE_RUNNING : ℕ
+STATE_RUNNING = 2
+abbrev pub STATE_COMPLETED : ℕ
+STATE_COMPLETED = 3
+abbrev pub STATE_RETRYABLE : ℕ
+STATE_RETRYABLE = 4
+abbrev pub STATE_DISCARDED : ℕ
+STATE_DISCARDED = 5
+abbrev pub STATE_CANCELLED : ℕ
+STATE_CANCELLED = 6
+
+abbrev pub is_terminal : ℕ → Bool
+is_terminal s = eqb s STATE_COMPLETED || eqb s STATE_DISCARDED || eqb s STATE_CANCELLED
+
+abbrev pub can_claim : ℕ → ℕ → ℕ → Bool
+can_claim s scheduled_at_ns now_ns =
+    cond (eqb s STATE_AVAILABLE || eqb s STATE_SCHEDULED || eqb s STATE_RETRYABLE)
+        (cond (ltb now_ns scheduled_at_ns) false true)
+        false
+
+-- When a Running job fails after `attempt` attempts with budget `max_attempts`:
+-- if attempt >= max_attempts -> Discarded (5), else -> Retryable (4).
+abbrev pub next_state_on_fail : ℕ → ℕ → ℕ
+next_state_on_fail attempt max_attempts =
+    cond (ltb attempt max_attempts) STATE_RETRYABLE STATE_DISCARDED
+
+-- Validate max_attempts in [1, 10_000].
+abbrev pub valid_max_attempts : ℕ → Bool
+valid_max_attempts n =
+    cond (ltb n 1) false (cond (ltb 10000 n) false true)
+
+-- Validate fixed backoff delay <= 365 days in ns (31_536_000_000_000_000).
+abbrev pub valid_fixed_backoff : ℕ → Bool
+valid_fixed_backoff d =
+    cond (ltb 31536000000000000 d) false true
+
+-- Validate exponential backoff bounds: 0 < base_ns <= max_ns <= 365 days in ns.
+abbrev pub valid_exp_backoff : ℕ → ℕ → Bool
+valid_exp_backoff base max_d =
+    cond (eqb base 0) false
+        (cond (ltb max_d base) false
+            (cond (ltb 31536000000000000 max_d) false true))
+
+-- Fencing check: a worker mutation is accepted iff claim_generation matches current row.
+abbrev pub fencing_ok : ℕ → ℕ → ℕ → Bool
+fencing_ok state expected_gen current_gen =
+    cond (eqb state STATE_RUNNING) (eqb expected_gen current_gen) false
+
+-- Crash rescue: a Running job is stuck iff now_ns >= lease_until_ns.
+abbrev pub is_lease_expired : ℕ → ℕ → ℕ → Bool
+is_lease_expired state lease_until_ns now_ns =
+    cond (eqb state STATE_RUNNING)
+        (cond (ltb now_ns lease_until_ns) false true)
+        false

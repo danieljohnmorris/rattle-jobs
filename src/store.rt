@@ -1,0 +1,413 @@
+// Copyright 2026 Daniel Morris
+// SPDX-License-Identifier: Apache-2.0
+
+//! Deterministic in-memory transactional job queue (`MemoryStore`) with priority ordering,
+//! scheduling, uniqueness/dedup hashing, `claim_generation` fencing, snooze without burning
+//! attempts, lease heartbeats, crash rescue, and periodic cron tick deduplication.
+
+use crate::backoff::{BackoffPolicy, compute_retry_delay_ns, mix64};
+use crate::job::{
+    InsertOptions, InsertResult, Job, JobError, JobState, Outcome, WorkerStats, can_claim,
+    fencing_ok, is_lease_expired, next_state_on_fail, valid_max_attempts,
+};
+
+/// Compute a deterministic 64-bit FNV-1a + SplitMix64 uniqueness hash for `(kind, queue, args)`.
+#[partial]
+pub fn compute_unique_key(kind: &str, queue: &str, args_json: &str, by_queue: bool, by_args: bool) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in kind.as_bytes() { h = (h ^ (*b as u64)).wrapping_mul(0x0100_0000_01b3); }
+    h = (h ^ 0xff).wrapping_mul(0x0100_0000_01b3);
+    if by_queue {
+        for b in queue.as_bytes() { h = (h ^ (*b as u64)).wrapping_mul(0x0100_0000_01b3); }
+    }
+    h = (h ^ 0xfe).wrapping_mul(0x0100_0000_01b3);
+    if by_args {
+        for b in args_json.as_bytes() { h = (h ^ (*b as u64)).wrapping_mul(0x0100_0000_01b3); }
+    }
+    mix64(h)
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+struct CronTick {
+    name: String,
+    fire_at_ns: u64,
+}
+
+/// Deterministic in-memory `JobStore` for zero-infra testing and simulations.
+#[derive(Drop)]
+pub struct MemoryStore {
+    next_id: u64,
+    jobs: Vec<Job>,
+    cron_ticks: Vec<CronTick>,
+}
+
+impl MemoryStore {
+    pub fn new() -> MemoryStore {
+        MemoryStore {
+            next_id: 1,
+            jobs: Vec::new(),
+            cron_ticks: Vec::new(),
+        }
+    }
+
+    #[total]
+    pub fn len(&self) -> usize { self.jobs.len() }
+
+    #[total]
+    pub fn is_empty(&self) -> bool { self.jobs.is_empty() }
+
+    #[partial]
+    pub fn get(&self, id: u64) -> Option<Job> {
+        let mut i: usize = 0;
+        while i < self.jobs.len() {
+            if self.jobs[i].id == id {
+                return Some(self.jobs[i].clone());
+            }
+            i = i.saturating_add(1);
+        }
+        None
+    }
+
+    #[partial]
+    pub fn insert(
+        &mut self,
+        kind: &str,
+        args_json: &str,
+        opts: &InsertOptions,
+        now_ns: u64,
+    ) -> Result<InsertResult, JobError> {
+        if !valid_max_attempts(opts.max_attempts) {
+            return Err(JobError::InvalidConfig(String::from("max_attempts must be in 1..=10000")));
+        }
+        let mut ukey: Option<u64> = None;
+        let mut uuntil: Option<u64> = None;
+        if let Some(u) = &opts.unique {
+            let k = compute_unique_key(kind, opts.queue.as_str(), args_json, u.by_queue, u.by_args);
+            let mut i: usize = 0;
+            while i < self.jobs.len() {
+                let j = &self.jobs[i];
+                if !j.state.is_terminal() && j.unique_key == Some(k) {
+                    let window_ok = match j.unique_until_ns {
+                        Some(exp) => now_ns < exp,
+                        None => true,
+                    };
+                    if window_ok {
+                        return Ok(InsertResult { id: j.id, unique_skipped: true });
+                    }
+                }
+                i = i.saturating_add(1);
+            }
+            ukey = Some(k);
+            if u.period_ns > 0 {
+                uuntil = Some(now_ns.saturating_add(u.period_ns));
+            }
+        }
+        let (state, sched) = match opts.scheduled_at_ns {
+            Some(at) if at > now_ns => (JobState::Scheduled, at),
+            Some(at) => (JobState::Available, at),
+            None => (JobState::Available, now_ns),
+        };
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        self.jobs.push(Job {
+            id,
+            kind: String::from(kind),
+            queue: opts.queue.clone(),
+            args_json: String::from(args_json),
+            state,
+            priority: opts.priority,
+            attempt: 0,
+            max_attempts: opts.max_attempts,
+            claim_generation: 0,
+            snooze_count: 0,
+            scheduled_at_ns: sched,
+            created_at_ns: now_ns,
+            lease_until_ns: None,
+            worker_id: None,
+            unique_key: ukey,
+            unique_until_ns: uuntil,
+            last_error: None,
+        });
+        Ok(InsertResult { id, unique_skipped: false })
+    }
+
+    /// Atomically enqueue a periodic cron tick, deduplicating `(name, fire_at_ns)` across schedulers.
+    #[partial]
+    pub fn insert_cron_tick(
+        &mut self,
+        name: &str,
+        fire_at_ns: u64,
+        kind: &str,
+        args_json: &str,
+        opts: &InsertOptions,
+        now_ns: u64,
+    ) -> Result<Option<InsertResult>, JobError> {
+        let mut i: usize = 0;
+        while i < self.cron_ticks.len() {
+            if self.cron_ticks[i].name == name && self.cron_ticks[i].fire_at_ns == fire_at_ns {
+                return Ok(None);
+            }
+            i = i.saturating_add(1);
+        }
+        self.cron_ticks.push(CronTick { name: String::from(name), fire_at_ns });
+        Ok(Some(self.insert(kind, args_json, opts, now_ns)?))
+    }
+
+    /// Claim the highest-priority (lowest `priority`, earliest `scheduled_at_ns`, lowest `id`) due job.
+    #[partial]
+    pub fn claim_next(&mut self, queue: &str, worker_id: &str, lease_ns: u64, now_ns: u64) -> Option<Job> {
+        let mut best: Option<usize> = None;
+        let mut i: usize = 0;
+        while i < self.jobs.len() {
+            let j = &self.jobs[i];
+            if j.queue == queue && can_claim(j.state.as_code(), j.scheduled_at_ns, now_ns) {
+                match best {
+                    None => best = Some(i),
+                    Some(bi) => {
+                        if bi < self.jobs.len() {
+                            let b = &self.jobs[bi];
+                            let better = j.priority < b.priority
+                                || (j.priority == b.priority && j.scheduled_at_ns < b.scheduled_at_ns)
+                                || (j.priority == b.priority && j.scheduled_at_ns == b.scheduled_at_ns && j.id < b.id);
+                            if better { best = Some(i); }
+                        }
+                    }
+                }
+            }
+            i = i.saturating_add(1);
+        }
+        let idx = best?;
+        if idx >= self.jobs.len() { return None; }
+        let job = &mut self.jobs[idx];
+        job.state = JobState::Running;
+        job.attempt = job.attempt.saturating_add(1);
+        job.claim_generation = job.claim_generation.saturating_add(1);
+        job.lease_until_ns = Some(now_ns.saturating_add(lease_ns));
+        job.worker_id = Some(String::from(worker_id));
+        Some(job.clone())
+    }
+
+    #[partial]
+    pub fn complete(&mut self, job_id: u64, expected_gen: u64) -> Result<(), JobError> {
+        let mut i: usize = 0;
+        while i < self.jobs.len() {
+            if self.jobs[i].id == job_id {
+                if !fencing_ok(self.jobs[i].state.as_code(), expected_gen, self.jobs[i].claim_generation) {
+                    return Err(JobError::StaleClaim(job_id));
+                }
+                self.jobs[i].state = JobState::Completed;
+                self.jobs[i].lease_until_ns = None;
+                return Ok(());
+            }
+            i = i.saturating_add(1);
+        }
+        Err(JobError::NotFound(job_id))
+    }
+
+    #[partial]
+    pub fn fail_with_backoff(
+        &mut self,
+        job_id: u64,
+        expected_gen: u64,
+        err: &str,
+        policy: BackoffPolicy,
+        now_ns: u64,
+    ) -> Result<JobState, JobError> {
+        let mut i: usize = 0;
+        while i < self.jobs.len() {
+            if self.jobs[i].id == job_id {
+                if !fencing_ok(self.jobs[i].state.as_code(), expected_gen, self.jobs[i].claim_generation) {
+                    return Err(JobError::StaleClaim(job_id));
+                }
+                let next_code = next_state_on_fail(self.jobs[i].attempt, self.jobs[i].max_attempts);
+                self.jobs[i].last_error = Some(String::from(err));
+                self.jobs[i].lease_until_ns = None;
+                if next_code == 4 {
+                    let delay = compute_retry_delay_ns(policy, self.jobs[i].attempt, job_id)?;
+                    self.jobs[i].state = JobState::Retryable;
+                    self.jobs[i].scheduled_at_ns = now_ns.saturating_add(delay);
+                    return Ok(JobState::Retryable);
+                } else {
+                    self.jobs[i].state = JobState::Discarded;
+                    return Ok(JobState::Discarded);
+                }
+            }
+            i = i.saturating_add(1);
+        }
+        Err(JobError::NotFound(job_id))
+    }
+
+    /// Snooze a running job without burning an attempt (`attempt` is decremented back).
+    #[partial]
+    pub fn snooze(&mut self, job_id: u64, expected_gen: u64, delay_ns: u64, now_ns: u64) -> Result<(), JobError> {
+        let mut i: usize = 0;
+        while i < self.jobs.len() {
+            if self.jobs[i].id == job_id {
+                if !fencing_ok(self.jobs[i].state.as_code(), expected_gen, self.jobs[i].claim_generation) {
+                    return Err(JobError::StaleClaim(job_id));
+                }
+                self.jobs[i].state = JobState::Scheduled;
+                if self.jobs[i].attempt > 0 {
+                    self.jobs[i].attempt = self.jobs[i].attempt - 1;
+                }
+                self.jobs[i].snooze_count = self.jobs[i].snooze_count.saturating_add(1);
+                self.jobs[i].scheduled_at_ns = now_ns.saturating_add(delay_ns);
+                self.jobs[i].lease_until_ns = None;
+                return Ok(());
+            }
+            i = i.saturating_add(1);
+        }
+        Err(JobError::NotFound(job_id))
+    }
+
+    #[partial]
+    pub fn discard(&mut self, job_id: u64, expected_gen: u64, reason: &str) -> Result<(), JobError> {
+        let mut i: usize = 0;
+        while i < self.jobs.len() {
+            if self.jobs[i].id == job_id {
+                if !fencing_ok(self.jobs[i].state.as_code(), expected_gen, self.jobs[i].claim_generation) {
+                    return Err(JobError::StaleClaim(job_id));
+                }
+                self.jobs[i].state = JobState::Discarded;
+                self.jobs[i].last_error = Some(String::from(reason));
+                self.jobs[i].lease_until_ns = None;
+                return Ok(());
+            }
+            i = i.saturating_add(1);
+        }
+        Err(JobError::NotFound(job_id))
+    }
+
+    #[partial]
+    pub fn cancel(&mut self, job_id: u64, expected_gen: u64, reason: &str) -> Result<(), JobError> {
+        let mut i: usize = 0;
+        while i < self.jobs.len() {
+            if self.jobs[i].id == job_id {
+                if !fencing_ok(self.jobs[i].state.as_code(), expected_gen, self.jobs[i].claim_generation) {
+                    return Err(JobError::StaleClaim(job_id));
+                }
+                self.jobs[i].state = JobState::Cancelled;
+                self.jobs[i].last_error = Some(String::from(reason));
+                self.jobs[i].lease_until_ns = None;
+                return Ok(());
+            }
+            i = i.saturating_add(1);
+        }
+        Err(JobError::NotFound(job_id))
+    }
+
+    #[partial]
+    pub fn heartbeat(&mut self, job_id: u64, expected_gen: u64, extend_ns: u64, now_ns: u64) -> Result<(), JobError> {
+        let mut i: usize = 0;
+        while i < self.jobs.len() {
+            if self.jobs[i].id == job_id {
+                if !fencing_ok(self.jobs[i].state.as_code(), expected_gen, self.jobs[i].claim_generation) {
+                    return Err(JobError::StaleClaim(job_id));
+                }
+                self.jobs[i].lease_until_ns = Some(now_ns.saturating_add(extend_ns));
+                return Ok(());
+            }
+            i = i.saturating_add(1);
+        }
+        Err(JobError::NotFound(job_id))
+    }
+
+    /// Reclaim abandoned `Running` jobs whose lease expired (`now_ns >= lease_until_ns`).
+    #[partial]
+    pub fn rescue_stuck(&mut self, now_ns: u64) -> u64 {
+        let mut rescued: u64 = 0;
+        let mut i: usize = 0;
+        while i < self.jobs.len() {
+            let expired = match self.jobs[i].lease_until_ns {
+                Some(lu) => is_lease_expired(self.jobs[i].state.as_code(), lu, now_ns),
+                None => false,
+            };
+            if expired {
+                let next_code = next_state_on_fail(self.jobs[i].attempt, self.jobs[i].max_attempts);
+                self.jobs[i].state = if next_code == 4 { JobState::Retryable } else { JobState::Discarded };
+                self.jobs[i].scheduled_at_ns = now_ns;
+                self.jobs[i].lease_until_ns = None;
+                self.jobs[i].last_error = Some(String::from("lease expired (rescued)"));
+                rescued = rescued.saturating_add(1);
+            }
+            i = i.saturating_add(1);
+        }
+        rescued
+    }
+
+    /// Process at most one due job using `handler`.
+    #[partial]
+    pub fn process_one<F: Fn(&Job) -> Outcome>(
+        &mut self,
+        queue: &str,
+        worker_id: &str,
+        lease_ns: u64,
+        policy: BackoffPolicy,
+        now_ns: u64,
+        handler: &F,
+    ) -> Result<Option<JobState>, JobError>
+        requires { (j : _) → F-Fn.pre handler.now j }
+    {
+        let Some(job) = self.claim_next(queue, worker_id, lease_ns, now_ns) else {
+            return Ok(None);
+        };
+        match handler(&job) {
+            Outcome::Ok => {
+                self.complete(job.id, job.claim_generation)?;
+                Ok(Some(JobState::Completed))
+            }
+            Outcome::Retry(err) => {
+                let st = self.fail_with_backoff(job.id, job.claim_generation, err.as_str(), policy, now_ns)?;
+                Ok(Some(st))
+            }
+            Outcome::Discard(reason) => {
+                self.discard(job.id, job.claim_generation, reason.as_str())?;
+                Ok(Some(JobState::Discarded))
+            }
+            Outcome::Snooze(delay_ns) => {
+                self.snooze(job.id, job.claim_generation, delay_ns, now_ns)?;
+                Ok(Some(JobState::Scheduled))
+            }
+            Outcome::Cancel(reason) => {
+                self.cancel(job.id, job.claim_generation, reason.as_str())?;
+                Ok(Some(JobState::Cancelled))
+            }
+        }
+    }
+
+    /// Drain up to `max_jobs` due jobs from `queue`.
+    #[partial]
+    pub fn drain_queue<F: Fn(&Job) -> Outcome>(
+        &mut self,
+        queue: &str,
+        worker_id: &str,
+        lease_ns: u64,
+        policy: BackoffPolicy,
+        now_ns: u64,
+        max_jobs: u64,
+        handler: &F,
+    ) -> Result<WorkerStats, JobError>
+        requires { (j : _) → F-Fn.pre handler.now j }
+    {
+        let mut stats = WorkerStats::zero();
+        let mut i: u64 = 0;
+        while i < max_jobs {
+            match self.process_one(queue, worker_id, lease_ns, policy, now_ns, handler)? {
+                None => break,
+                Some(st) => {
+                    stats.claimed = stats.claimed.saturating_add(1);
+                    match st {
+                        JobState::Completed => stats.completed = stats.completed.saturating_add(1),
+                        JobState::Retryable => stats.retried = stats.retried.saturating_add(1),
+                        JobState::Discarded => stats.discarded = stats.discarded.saturating_add(1),
+                        JobState::Scheduled => stats.snoozed = stats.snoozed.saturating_add(1),
+                        JobState::Cancelled => stats.cancelled = stats.cancelled.saturating_add(1),
+                        _ => {}
+                    }
+                }
+            }
+            i = i.saturating_add(1);
+        }
+        Ok(stats)
+    }
+}

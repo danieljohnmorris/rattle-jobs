@@ -1,0 +1,133 @@
+// Copyright 2026 Daniel Morris
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle_jobs` — Pure-Rattle, zero-C River/Oban-style transactional background job queue
+//! with built-in retry/backoff (`backoff.rt`), uniqueness/dedup hashing, snooze without burning
+//! attempts, `claim_generation` fencing, lease heartbeats, crash rescue, periodic cron tick
+//! deduplication, `MemoryStore`, and parameterized SQL adapters for `rattle_pg` & `rattle_sqlite`.
+
+pub mod job;
+pub mod backoff;
+pub mod store;
+pub mod sql_adapters;
+
+pub use backoff::{
+    BackoffPolicy, MAX_BACKOFF_NS, compute_retry_delay_ns, mix64, valid_exp_backoff,
+    valid_fixed_backoff,
+};
+pub use job::{
+    InsertOptions, InsertResult, Job, JobError, JobState, MAX_ATTEMPTS_LIMIT, Outcome,
+    STATE_AVAILABLE, STATE_CANCELLED, STATE_COMPLETED, STATE_DISCARDED, STATE_RETRYABLE,
+    STATE_RUNNING, STATE_SCHEDULED, UniqueOptions, WorkerStats, can_claim, fencing_ok,
+    is_lease_expired, is_terminal, next_state_on_fail, valid_max_attempts,
+};
+pub use sql_adapters::{
+    pg_claim_skip_locked_sql, pg_insert_sql, pg_schema_sql, sqlite_claim_one_sql,
+    sqlite_schema_sql,
+};
+pub use store::{MemoryStore, compute_unique_key};
+
+#[test]
+fn test_job_fsm_and_fencing_laws() {
+    assert!(!is_terminal(STATE_AVAILABLE));
+    assert!(!is_terminal(STATE_RUNNING));
+    assert!(is_terminal(STATE_COMPLETED));
+    assert!(is_terminal(STATE_DISCARDED));
+    assert!(is_terminal(STATE_CANCELLED));
+    assert!(can_claim(STATE_AVAILABLE, 100, 100));
+    assert!(!can_claim(STATE_SCHEDULED, 200, 100));
+    assert!(!can_claim(STATE_RUNNING, 0, 100));
+    assert_eq!(next_state_on_fail(1, 3), STATE_RETRYABLE);
+    assert_eq!(next_state_on_fail(3, 3), STATE_DISCARDED);
+    assert!(valid_max_attempts(25));
+    assert!(!valid_max_attempts(0));
+    assert!(!valid_max_attempts(10_001));
+    assert!(fencing_ok(STATE_RUNNING, 7, 7));
+    assert!(!fencing_ok(STATE_RUNNING, 6, 7));
+    assert!(is_lease_expired(STATE_RUNNING, 50, 50));
+    assert!(!is_lease_expired(STATE_RUNNING, 51, 50));
+}
+
+#[test]
+fn test_backoff_fixed_and_exponential_capped() {
+    assert!(valid_fixed_backoff(0));
+    assert!(valid_fixed_backoff(MAX_BACKOFF_NS));
+    assert!(!valid_fixed_backoff(MAX_BACKOFF_NS + 1));
+    assert!(valid_exp_backoff(1_000, 10_000));
+    assert!(!valid_exp_backoff(0, 10_000));
+    assert!(!valid_exp_backoff(20_000, 10_000));
+    assert_eq!(compute_retry_delay_ns(BackoffPolicy::Fixed(500), 1, 1).unwrap(), 500);
+    let exp = BackoffPolicy::Exponential { base_ns: 1000, max_ns: 8000, jitter_seed: 42 };
+    let d1 = compute_retry_delay_ns(exp, 1, 7).unwrap();
+    let d10 = compute_retry_delay_ns(exp, 10, 7).unwrap();
+    assert!(d1 <= 1000);
+    assert!(d10 <= 8000);
+}
+
+#[test]
+fn test_memory_store_priority_and_drain() {
+    let mut store = MemoryStore::new();
+    let mut low = InsertOptions::default();
+    low.priority = 10;
+    let mut high = InsertOptions::default();
+    high.priority = 1;
+    let r1 = store.insert("email", "{\"id\":1}", &low, 100).unwrap();
+    let r2 = store.insert("email", "{\"id\":2}", &high, 100).unwrap();
+    let first = store.claim_next("default", "w1", 5000, 100).unwrap();
+    assert_eq!(first.id, r2.id);
+    assert_eq!(first.claim_generation, 1);
+    assert!(store.complete(first.id, first.claim_generation).is_ok());
+    // Stale claim generation must be rejected
+    assert_eq!(store.complete(first.id, first.claim_generation), Err(JobError::StaleClaim(first.id)));
+    let second = store.claim_next("default", "w1", 5000, 100).unwrap();
+    assert_eq!(second.id, r1.id);
+    assert!(store.complete(second.id, second.claim_generation).is_ok());
+}
+
+#[test]
+fn test_memory_store_snooze_retry_and_rescue() {
+    let mut store = MemoryStore::new();
+    let mut opts = InsertOptions::default();
+    opts.max_attempts = 2;
+    let res = store.insert("sync", "{}", &opts, 0).unwrap();
+
+    // Snooze does NOT burn attempts
+    let c1 = store.claim_next("default", "w1", 1000, 0).unwrap();
+    assert_eq!(c1.attempt, 1);
+    store.snooze(c1.id, c1.claim_generation, 500, 0).unwrap();
+    let after_snooze = store.get(res.id).unwrap();
+    assert_eq!(after_snooze.attempt, 0);
+    assert_eq!(after_snooze.snooze_count, 1);
+
+    // Claim + crash rescue moves to Retryable
+    let c2 = store.claim_next("default", "w1", 1000, 600).unwrap();
+    assert_eq!(c2.attempt, 1);
+    assert_eq!(store.rescue_stuck(2000), 1);
+    assert_eq!(store.get(res.id).unwrap().state, JobState::Retryable);
+
+    // Second failure exhausts max_attempts -> Discarded
+    let c3 = store.claim_next("default", "w2", 1000, 2000).unwrap();
+    let st = store.fail_with_backoff(c3.id, c3.claim_generation, "boom", BackoffPolicy::Fixed(10), 2000).unwrap();
+    assert_eq!(st, JobState::Discarded);
+}
+
+#[test]
+fn test_memory_store_dedup_and_cron_ticks() {
+    let mut store = MemoryStore::new();
+    let mut opts = InsertOptions::default();
+    opts.unique = Some(UniqueOptions::default_for(60_000));
+    let a = store.insert("digest", "{\"u\":1}", &opts, 100).unwrap();
+    let b = store.insert("digest", "{\"u\":1}", &opts, 200).unwrap();
+    assert!(!a.unique_skipped);
+    assert!(b.unique_skipped);
+    assert_eq!(a.id, b.id);
+
+    // Cron tick dedup on (name, fire_at_ns)
+    let plain = InsertOptions::default();
+    let t1 = store.insert_cron_tick("nightly", 1000, "cleanup", "{}", &plain, 1000).unwrap();
+    let t2 = store.insert_cron_tick("nightly", 1000, "cleanup", "{}", &plain, 1000).unwrap();
+    assert!(t1.is_some());
+    assert!(t2.is_none());
+    assert!(pg_claim_skip_locked_sql().contains("SKIP LOCKED"));
+    assert!(sqlite_claim_one_sql().contains("RETURNING"));
+}
