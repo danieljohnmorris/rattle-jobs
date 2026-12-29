@@ -1,0 +1,102 @@
+// Copyright 2026 Daniel Morris
+// SPDX-License-Identifier: Apache-2.0
+
+//! Live PostgreSQL adapter (`PgJobStore`) wired directly onto `rattle_pg::PgClient<S>`,
+//! executing parameterized `rattle_jobs` queries and `FOR UPDATE SKIP LOCKED` batch claims.
+
+use rattle_async_core::traits::{AsyncRead, AsyncWrite};
+use rattle_jobs::{
+    InsertOptions, pg_claim_skip_locked_sql, pg_insert_sql, pg_schema_sql,
+};
+use rattle_pg::{PgClient, PgError, PgRow, PgValue};
+
+/// Ensure `rattle_jobs` tables and partial claim index exist in PostgreSQL.
+#[partial]
+pub async fn ensure_jobs_schema<S: AsyncRead + AsyncWrite + Drop>(
+    client: &mut PgClient<S>,
+) -> Result<(), PgError> {
+    let _ = client.execute_simple(pg_schema_sql()).await?;
+    Ok(())
+}
+
+/// Enqueue a job inside the caller's active `PgClient` transaction (`$1..$9`).
+#[partial]
+pub async fn enqueue_in_tx<S: AsyncRead + AsyncWrite + Drop>(
+    client: &mut PgClient<S>,
+    kind: &str,
+    args_json: &str,
+    opts: &InsertOptions,
+    now_ns: i64,
+) -> Result<Option<i64>, PgError> {
+    let (state_str, sched_ns) = match opts.scheduled_at_ns {
+        Some(at) => {
+            let clamped = if at > 9_223_372_036_854_775_807u64 { 9_223_372_036_854_775_807i64 } else { at as i64 };
+            if clamped > now_ns { ("scheduled", clamped) } else { ("available", clamped) }
+        }
+        None => ("available", now_ns),
+    };
+    let ma_i32 = if opts.max_attempts > 2_147_483_647u32 { 2_147_483_647i32 } else { opts.max_attempts as i32 };
+    let params = [
+        PgValue::Text(String::from(kind)),
+        PgValue::Text(opts.queue.clone()),
+        PgValue::Text(String::from(args_json)),
+        PgValue::Text(String::from(state_str)),
+        PgValue::Int32(opts.priority),
+        PgValue::Int32(ma_i32),
+        PgValue::Int64(sched_ns),
+        PgValue::Int64(now_ns),
+        PgValue::Null,
+    ];
+    let rows = client.query_params(pg_insert_sql(), &params).await?;
+    if rows.len() >= 1 {
+        return Ok(rows[0].get_i64(0));
+    }
+    Ok(None)
+}
+
+/// Atomically claim up to `limit` due jobs using `FOR UPDATE SKIP LOCKED`.
+#[partial]
+pub async fn claim_batch<S: AsyncRead + AsyncWrite + Drop>(
+    client: &mut PgClient<S>,
+    queue: &str,
+    now_ns: i64,
+    limit: i32,
+    worker_id: &str,
+    lease_until_ns: i64,
+) -> Result<Vec<PgRow>, PgError> {
+    let params = [
+        PgValue::Text(String::from(queue)),
+        PgValue::Int64(now_ns),
+        PgValue::Int32(limit),
+        PgValue::Text(String::from(worker_id)),
+        PgValue::Int64(lease_until_ns),
+    ];
+    client.query_params(pg_claim_skip_locked_sql(), &params).await
+}
+
+/// Mark a claimed job `completed` guarded by its `claim_generation` fencing token.
+#[partial]
+pub async fn complete_fenced<S: AsyncRead + AsyncWrite + Drop>(
+    client: &mut PgClient<S>,
+    job_id: i64,
+    claim_generation: i64,
+) -> Result<Vec<PgRow>, PgError> {
+    let params = [PgValue::Int64(job_id), PgValue::Int64(claim_generation)];
+    client.query_params(
+        "UPDATE rattle_jobs SET state = 'completed', lease_until_ns = NULL WHERE id = $1 AND state = 'running' AND claim_generation = $2 RETURNING id",
+        &params,
+    ).await
+}
+
+/// Reclaim expired `running` leases back to `retryable` (or `discarded` when attempts are exhausted).
+#[partial]
+pub async fn rescue_stuck<S: AsyncRead + AsyncWrite + Drop>(
+    client: &mut PgClient<S>,
+    now_ns: i64,
+) -> Result<Vec<PgRow>, PgError> {
+    let params = [PgValue::Int64(now_ns)];
+    client.query_params(
+        "UPDATE rattle_jobs SET state = CASE WHEN attempt < max_attempts THEN 'retryable' ELSE 'discarded' END, scheduled_at_ns = $1, lease_until_ns = NULL, last_error = 'lease expired (rescued)' WHERE state = 'running' AND lease_until_ns IS NOT NULL AND lease_until_ns <= $1 RETURNING id",
+        &params,
+    ).await
+}
