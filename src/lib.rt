@@ -130,4 +130,51 @@ fn test_memory_store_dedup_and_cron_ticks() {
     assert!(t2.is_none());
     assert!(pg_claim_skip_locked_sql().contains("SKIP LOCKED"));
     assert!(sqlite_claim_one_sql().contains("RETURNING"));
+    assert!(pg_schema_sql().contains("CHECK (max_attempts BETWEEN 1 AND 10000)"));
+    assert!(sqlite_schema_sql().contains("CHECK (max_attempts BETWEEN 1 AND 10000)"));
+    assert!(pg_insert_sql().contains("unique_until_ns"));
+}
+
+#[test]
+fn test_fail_with_backoff_invalid_policy_preserves_running_lease() {
+    let mut store = MemoryStore::new();
+    let mut opts = InsertOptions::default();
+    opts.max_attempts = 3;
+    let res = store.insert("email", "{}", &opts, 0).unwrap();
+    let claimed = store.claim_next("default", "w1", 5_000, 100).unwrap();
+    assert_eq!(claimed.lease_until_ns, Some(5_100));
+
+    // Invalid backoff policy must fail WITHOUT clearing lease_until_ns or stranding job
+    let bad = BackoffPolicy::Fixed(MAX_BACKOFF_NS + 1);
+    let err = store.fail_with_backoff(claimed.id, claimed.claim_generation, "transient", bad, 200);
+    assert!(err.is_err());
+
+    let after = store.get(res.id).unwrap();
+    assert_eq!(after.state, JobState::Running);
+    assert_eq!(after.lease_until_ns, Some(5_100));
+    assert_eq!(after.last_error, None);
+
+    // Job remains rescuable after lease expires
+    assert_eq!(store.rescue_stuck(5_100), 1);
+    assert_eq!(store.get(res.id).unwrap().state, JobState::Retryable);
+}
+
+#[test]
+fn test_insert_cron_tick_error_does_not_consume_tick() {
+    let mut store = MemoryStore::new();
+    let mut bad_opts = InsertOptions::default();
+    bad_opts.max_attempts = 0;
+
+    // Failed insert must NOT record the cron tick
+    let failed = store.insert_cron_tick("nightly", 10_000, "cleanup", "{}", &bad_opts, 10_000);
+    assert!(failed.is_err());
+
+    // Retrying the same (name, fire_at_ns) with valid options must succeed
+    let good_opts = InsertOptions::default();
+    let retried = store.insert_cron_tick("nightly", 10_000, "cleanup", "{}", &good_opts, 10_000).unwrap();
+    assert!(retried.is_some());
+
+    // Subsequent duplicate tick is properly deduplicated
+    let dup = store.insert_cron_tick("nightly", 10_000, "cleanup", "{}", &good_opts, 10_000).unwrap();
+    assert!(dup.is_none());
 }

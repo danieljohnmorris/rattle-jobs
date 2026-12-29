@@ -149,8 +149,9 @@ impl MemoryStore {
             }
             i = i.saturating_add(1);
         }
+        let res = self.insert(kind, args_json, opts, now_ns)?;
         self.cron_ticks.push(CronTick { name: String::from(name), fire_at_ns });
-        Ok(Some(self.insert(kind, args_json, opts, now_ns)?))
+        Ok(Some(res))
     }
 
     /// Claim the highest-priority (lowest `priority`, earliest `scheduled_at_ns`, lowest `id`) due job.
@@ -220,14 +221,16 @@ impl MemoryStore {
                     return Err(JobError::StaleClaim(job_id));
                 }
                 let next_code = next_state_on_fail(self.jobs[i].attempt, self.jobs[i].max_attempts);
-                self.jobs[i].last_error = Some(String::from(err));
-                self.jobs[i].lease_until_ns = None;
                 if next_code == 4 {
                     let delay = compute_retry_delay_ns(policy, self.jobs[i].attempt, job_id)?;
+                    self.jobs[i].last_error = Some(String::from(err));
+                    self.jobs[i].lease_until_ns = None;
                     self.jobs[i].state = JobState::Retryable;
                     self.jobs[i].scheduled_at_ns = now_ns.saturating_add(delay);
                     return Ok(JobState::Retryable);
                 } else {
+                    self.jobs[i].last_error = Some(String::from(err));
+                    self.jobs[i].lease_until_ns = None;
                     self.jobs[i].state = JobState::Discarded;
                     return Ok(JobState::Discarded);
                 }

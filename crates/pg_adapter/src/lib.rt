@@ -6,13 +6,93 @@
 
 use rattle_async_core::traits::{AsyncRead, AsyncWrite};
 use rattle_jobs::{
-    InsertOptions, pg_claim_skip_locked_sql, pg_insert_sql, pg_schema_sql,
+    InsertOptions, compute_unique_key, pg_claim_skip_locked_sql, pg_schema_sql, valid_max_attempts,
 };
 use rattle_pg::{PgClient, PgError, PgRow, PgValue};
 
 pub const RATTLE_JOBS_PG_SCHEMA_VERSION: u32 = 1;
 
 pub fn adapter_name() -> &'static str { "rattle_jobs_pg" }
+
+const PG_INSERT_WITH_UNIQUE_SQL: &'static str =
+    "INSERT INTO rattle_jobs (kind, queue, args_json, state, priority, max_attempts, scheduled_at_ns, created_at_ns, unique_key, unique_until_ns)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+     RETURNING id";
+
+const PG_UNIQUE_LOCK_SQL: &'static str = "SELECT pg_advisory_xact_lock($1)";
+
+const PG_UNIQUE_EXISTS_SQL: &'static str =
+    "SELECT id FROM rattle_jobs
+     WHERE unique_key = $1
+       AND state NOT IN ('completed', 'discarded', 'cancelled')
+       AND (unique_until_ns IS NULL OR unique_until_ns > $2)
+     LIMIT 1";
+
+/// Lossless bijective two's-complement conversion from `u64` to PostgreSQL `BIGINT` (`i64`).
+#[total]
+pub fn u64_to_pg_bigint(v: u64) -> i64 {
+    if v <= 9_223_372_036_854_775_807u64 {
+        v as i64
+    } else {
+        let diff = (v - 9_223_372_036_854_775_808u64) as i64;
+        i64::MIN + diff
+    }
+}
+
+/// Validate enqueue options and build the 10-element parameter list (`$1..$10`)
+/// plus optional uniqueness key (`Some(key_i64)` when `opts.unique` is set).
+#[partial]
+pub fn prepare_enqueue_params(
+    kind: &str,
+    args_json: &str,
+    opts: &InsertOptions,
+    now_ns: i64,
+) -> Result<([PgValue; 10], Option<i64>), PgError> {
+    if !valid_max_attempts(opts.max_attempts) {
+        return Err(PgError::Protocol(String::from("max_attempts must be in 1..=10000")));
+    }
+    let (state_str, sched_ns) = match opts.scheduled_at_ns {
+        Some(at) => {
+            if at > 9_223_372_036_854_775_807u64 {
+                return Err(PgError::Protocol(String::from("scheduled_at_ns exceeds i64::MAX")));
+            }
+            let at_i64 = at as i64;
+            if at_i64 > now_ns { ("scheduled", at_i64) } else { ("available", at_i64) }
+        }
+        None => ("available", now_ns),
+    };
+    let (unique_key_opt, unique_key_val, unique_until_val) = match &opts.unique {
+        Some(u) => {
+            let k = compute_unique_key(kind, opts.queue.as_str(), args_json, u.by_queue, u.by_args);
+            let k_i64 = u64_to_pg_bigint(k);
+            let until_val = if u.period_ns > 0 {
+                let period_i64 = if u.period_ns > 9_223_372_036_854_775_807u64 {
+                    9_223_372_036_854_775_807i64
+                } else {
+                    u.period_ns as i64
+                };
+                PgValue::Int64(now_ns.saturating_add(period_i64))
+            } else {
+                PgValue::Null
+            };
+            (Some(k_i64), PgValue::Int64(k_i64), until_val)
+        }
+        None => (None, PgValue::Null, PgValue::Null),
+    };
+    let params = [
+        PgValue::Text(String::from(kind)),
+        PgValue::Text(opts.queue.clone()),
+        PgValue::Text(String::from(args_json)),
+        PgValue::Text(String::from(state_str)),
+        PgValue::Int32(opts.priority),
+        PgValue::Int32(opts.max_attempts as i32),
+        PgValue::Int64(sched_ns),
+        PgValue::Int64(now_ns),
+        unique_key_val,
+        unique_until_val,
+    ];
+    Ok((params, unique_key_opt))
+}
 
 /// Ensure `rattle_jobs` tables and partial claim index exist in PostgreSQL.
 #[partial]
@@ -23,7 +103,9 @@ pub async fn ensure_jobs_schema<S: AsyncRead + AsyncWrite + Drop>(
     Ok(())
 }
 
-/// Enqueue a job inside the caller's active `PgClient` transaction (`$1..$9`).
+/// Enqueue a job inside the caller's active `PgClient` transaction (`$1..$10`).
+/// Enforces `valid_max_attempts` and transactional uniqueness deduplication via
+/// `pg_advisory_xact_lock` when `opts.unique` is set (returns `Ok(None)` if deduplicated).
 #[partial]
 pub async fn enqueue_in_tx<S: AsyncRead + AsyncWrite + Drop>(
     client: &mut PgClient<S>,
@@ -32,26 +114,17 @@ pub async fn enqueue_in_tx<S: AsyncRead + AsyncWrite + Drop>(
     opts: &InsertOptions,
     now_ns: i64,
 ) -> Result<Option<i64>, PgError> {
-    let (state_str, sched_ns) = match opts.scheduled_at_ns {
-        Some(at) => {
-            let clamped = if at > 9_223_372_036_854_775_807u64 { 9_223_372_036_854_775_807i64 } else { at as i64 };
-            if clamped > now_ns { ("scheduled", clamped) } else { ("available", clamped) }
+    let (params, unique_key_opt) = prepare_enqueue_params(kind, args_json, opts, now_ns)?;
+    if let Some(ukey) = unique_key_opt {
+        let lock_params = [PgValue::Int64(ukey)];
+        let _ = client.query_params(PG_UNIQUE_LOCK_SQL, &lock_params).await?;
+        let dup_params = [PgValue::Int64(ukey), PgValue::Int64(now_ns)];
+        let existing = client.query_params(PG_UNIQUE_EXISTS_SQL, &dup_params).await?;
+        if !existing.is_empty() {
+            return Ok(None);
         }
-        None => ("available", now_ns),
-    };
-    let ma_i32 = if opts.max_attempts > 2_147_483_647u32 { 2_147_483_647i32 } else { opts.max_attempts as i32 };
-    let params = [
-        PgValue::Text(String::from(kind)),
-        PgValue::Text(opts.queue.clone()),
-        PgValue::Text(String::from(args_json)),
-        PgValue::Text(String::from(state_str)),
-        PgValue::Int32(opts.priority),
-        PgValue::Int32(ma_i32),
-        PgValue::Int64(sched_ns),
-        PgValue::Int64(now_ns),
-        PgValue::Null,
-    ];
-    let rows = client.query_params(pg_insert_sql(), &params).await?;
+    }
+    let rows = client.query_params(PG_INSERT_WITH_UNIQUE_SQL, &params).await?;
     if rows.len() >= 1 {
         return Ok(rows[0].get_i64(0));
     }
@@ -103,4 +176,30 @@ pub async fn rescue_stuck<S: AsyncRead + AsyncWrite + Drop>(
         "UPDATE rattle_jobs SET state = CASE WHEN attempt < max_attempts THEN 'retryable' ELSE 'discarded' END, scheduled_at_ns = $1, lease_until_ns = NULL, last_error = 'lease expired (rescued)' WHERE state = 'running' AND lease_until_ns IS NOT NULL AND lease_until_ns <= $1 RETURNING id",
         &params,
     ).await
+}
+
+#[test]
+fn test_prepare_enqueue_params_unique_and_validation() {
+    use rattle_jobs::UniqueOptions;
+
+    let mut bad = InsertOptions::default();
+    bad.max_attempts = 0;
+    assert!(prepare_enqueue_params("email", "{}", &bad, 1000).is_err());
+
+    bad.max_attempts = 10_001;
+    assert!(prepare_enqueue_params("email", "{}", &bad, 1000).is_err());
+
+    let mut opts = InsertOptions::default();
+    opts.unique = Some(UniqueOptions::default_for(60_000));
+    let (params, ukey_opt) = prepare_enqueue_params("digest", "{\"u\":1}", &opts, 500).unwrap();
+    let expected_k = u64_to_pg_bigint(compute_unique_key("digest", "default", "{\"u\":1}", true, true));
+    assert_eq!(ukey_opt, Some(expected_k));
+    assert_eq!(params[8], PgValue::Int64(expected_k));
+    assert_eq!(params[9], PgValue::Int64(60_500));
+
+    let plain = InsertOptions::default();
+    let (plain_params, plain_ukey) = prepare_enqueue_params("digest", "{}", &plain, 500).unwrap();
+    assert_eq!(plain_ukey, None);
+    assert_eq!(plain_params[8], PgValue::Null);
+    assert_eq!(plain_params[9], PgValue::Null);
 }

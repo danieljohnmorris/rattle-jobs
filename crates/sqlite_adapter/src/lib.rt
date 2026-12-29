@@ -4,22 +4,44 @@
 //! Pure-Rattle SQLite adapter for `rattle_jobs` (atomic `UPDATE ... RETURNING` claims,
 //! SQL string escaping, and complete schema/lifecycle SQL statements for any SQLite runner).
 
+use rattle_jobs::{InsertOptions, JobError, valid_max_attempts};
+
 pub const RATTLE_JOBS_SQLITE_SCHEMA_VERSION: u32 = 1;
 
 pub fn adapter_name() -> &'static str { "rattle_jobs_sqlite" }
 
-/// Escape single quotes (`'` -> `''`) for safe SQLite string literals.
+/// Validate enqueue options against the proved `valid_max_attempts` bounds (`1..=10000`).
 #[partial]
-pub fn sqlite_escape_str(s: &str) -> String {
-    let mut out = String::with_capacity(s.len().saturating_add(4));
-    for b in s.as_bytes() {
-        if *b == b'\'' {
-            out.push_str("''");
-        } else if *b != 0 {
-            out.push(*b as char);
-        }
+pub fn validate_insert_options(opts: &InsertOptions) -> Result<(), JobError> {
+    if !valid_max_attempts(opts.max_attempts) {
+        return Err(JobError::InvalidConfig(String::from("max_attempts must be in 1..=10000")));
     }
-    out
+    Ok(())
+}
+
+/// Escape single quotes (`'` -> `''`) for safe SQLite string literals.
+/// Preserves valid multi-byte UTF-8 byte-for-byte and rejects embedded NUL bytes.
+#[partial]
+pub fn sqlite_escape_str(s: &str) -> Result<String, JobError> {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len().saturating_add(4));
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == 0 {
+            return Err(JobError::InvalidConfig(String::from("sqlite string literal cannot contain NUL byte")));
+        } else if b == b'\'' {
+            out.push(b'\'');
+            out.push(b'\'');
+        } else {
+            out.push(b);
+        }
+        i = i.saturating_add(1);
+    }
+    match core::str::from_utf8(out.as_slice()) {
+        Ok(v) => Ok(String::from(v)),
+        Err(_) => Err(JobError::InvalidConfig(String::from("invalid UTF-8 in sqlite string literal"))),
+    }
 }
 
 /// Complete SQLite DDL for `rattle_jobs`, claim index, and `rattle_jobs_cron_ticks`.
@@ -32,7 +54,7 @@ pub fn schema_sql() -> &'static str {
         state TEXT NOT NULL DEFAULT 'available',
         priority INTEGER NOT NULL DEFAULT 0,
         attempt INTEGER NOT NULL DEFAULT 0,
-        max_attempts INTEGER NOT NULL DEFAULT 25,
+        max_attempts INTEGER NOT NULL DEFAULT 25 CHECK (max_attempts BETWEEN 1 AND 10000),
         claim_generation INTEGER NOT NULL DEFAULT 0,
         snooze_count INTEGER NOT NULL DEFAULT 0,
         scheduled_at_ns INTEGER NOT NULL,
@@ -84,10 +106,21 @@ pub fn rescue_stuck_sql() -> &'static str {
 
 #[test]
 fn test_sqlite_escape_and_sql_builders() {
-    assert_eq!(sqlite_escape_str("o'reilly"), "o''reilly");
+    assert_eq!(sqlite_escape_str("o'reilly").unwrap(), "o''reilly");
+    assert_eq!(sqlite_escape_str("café").unwrap(), "café");
+    assert_eq!(sqlite_escape_str("café's 日本語").unwrap(), "café''s 日本語");
+    assert!(sqlite_escape_str("ab\0cd").is_err());
     assert_eq!(adapter_name(), "rattle_jobs_sqlite");
     assert!(schema_sql().contains("rattle_jobs_cron_ticks"));
+    assert!(schema_sql().contains("CHECK (max_attempts BETWEEN 1 AND 10000)"));
     assert!(claim_one_sql().contains("RETURNING"));
     assert!(complete_fenced_sql().contains("claim_generation"));
     assert!(rescue_stuck_sql().contains("lease_until_ns"));
+    let mut bad = InsertOptions::default();
+    bad.max_attempts = 0;
+    assert!(validate_insert_options(&bad).is_err());
+    bad.max_attempts = 10_001;
+    assert!(validate_insert_options(&bad).is_err());
+    let good = InsertOptions::default();
+    assert!(validate_insert_options(&good).is_ok());
 }
