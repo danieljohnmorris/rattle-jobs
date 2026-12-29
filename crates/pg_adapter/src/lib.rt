@@ -10,6 +10,10 @@ use rattle_jobs::{
 };
 use rattle_pg::{PgClient, PgError, PgRow, PgValue};
 
+pub const RATTLE_JOBS_PG_SCHEMA_VERSION: u32 = 1;
+
+pub fn adapter_name() -> &'static str { "rattle_jobs_pg" }
+
 /// Ensure `rattle_jobs` tables and partial claim index exist in PostgreSQL.
 #[partial]
 pub async fn ensure_jobs_schema<S: AsyncRead + AsyncWrite + Drop>(

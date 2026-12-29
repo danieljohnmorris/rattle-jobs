@@ -1,0 +1,15 @@
+[seed]
+name = "rattle_jobs_sqlite"
+version = "0.1.0"
+edition = "2026"
+kind = "lib"
+description = "Pure-Rattle SQLite adapter and SQL builder for rattle_jobs (atomic UPDATE ... RETURNING claims, zero C)."
+license = "Apache-2.0"
+repository = "https://github.com/danieljohnmorris/rattle-jobs"
+keywords = ["jobs", "sqlite", "queue", "background", "sql"]
+
+[toolchain]
+rattle = "0.1.0"
+
+[dependencies]
+rattle_jobs = "^0.1.0"

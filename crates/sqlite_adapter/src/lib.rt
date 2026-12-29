@@ -1,0 +1,93 @@
+// Copyright 2026 Daniel Morris
+// SPDX-License-Identifier: Apache-2.0
+
+//! Pure-Rattle SQLite adapter for `rattle_jobs` (atomic `UPDATE ... RETURNING` claims,
+//! SQL string escaping, and complete schema/lifecycle SQL statements for any SQLite runner).
+
+pub const RATTLE_JOBS_SQLITE_SCHEMA_VERSION: u32 = 1;
+
+pub fn adapter_name() -> &'static str { "rattle_jobs_sqlite" }
+
+/// Escape single quotes (`'` -> `''`) for safe SQLite string literals.
+#[partial]
+pub fn sqlite_escape_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len().saturating_add(4));
+    for b in s.as_bytes() {
+        if *b == b'\'' {
+            out.push_str("''");
+        } else if *b != 0 {
+            out.push(*b as char);
+        }
+    }
+    out
+}
+
+/// Complete SQLite DDL for `rattle_jobs`, claim index, and `rattle_jobs_cron_ticks`.
+pub fn schema_sql() -> &'static str {
+    "CREATE TABLE IF NOT EXISTS rattle_jobs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        kind TEXT NOT NULL,
+        queue TEXT NOT NULL DEFAULT 'default',
+        args_json TEXT NOT NULL,
+        state TEXT NOT NULL DEFAULT 'available',
+        priority INTEGER NOT NULL DEFAULT 0,
+        attempt INTEGER NOT NULL DEFAULT 0,
+        max_attempts INTEGER NOT NULL DEFAULT 25,
+        claim_generation INTEGER NOT NULL DEFAULT 0,
+        snooze_count INTEGER NOT NULL DEFAULT 0,
+        scheduled_at_ns INTEGER NOT NULL,
+        created_at_ns INTEGER NOT NULL,
+        lease_until_ns INTEGER,
+        worker_id TEXT,
+        unique_key INTEGER,
+        unique_until_ns INTEGER,
+        last_error TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_rattle_jobs_claim
+        ON rattle_jobs (queue, priority, scheduled_at_ns, id)
+        WHERE state IN ('available', 'scheduled', 'retryable');
+    CREATE TABLE IF NOT EXISTS rattle_jobs_cron_ticks (
+        name TEXT NOT NULL,
+        fire_at_ns INTEGER NOT NULL,
+        PRIMARY KEY (name, fire_at_ns)
+    );"
+}
+
+/// Build an atomic SQLite `UPDATE ... RETURNING` single-job claim query.
+pub fn claim_one_sql() -> &'static str {
+    "UPDATE rattle_jobs
+     SET state = 'running',
+         attempt = attempt + 1,
+         claim_generation = claim_generation + 1,
+         worker_id = ?3,
+         lease_until_ns = ?4
+     WHERE id = (
+         SELECT id FROM rattle_jobs
+         WHERE queue = ?1
+           AND state IN ('available', 'scheduled', 'retryable')
+           AND scheduled_at_ns <= ?2
+         ORDER BY priority ASC, scheduled_at_ns ASC, id ASC
+         LIMIT 1
+     )
+     RETURNING id, kind, queue, args_json, attempt, max_attempts, claim_generation"
+}
+
+/// Build a fenced SQLite completion statement (`claim_generation` guard).
+pub fn complete_fenced_sql() -> &'static str {
+    "UPDATE rattle_jobs SET state = 'completed', lease_until_ns = NULL WHERE id = ?1 AND state = 'running' AND claim_generation = ?2 RETURNING id"
+}
+
+/// Build a SQLite crash-rescue statement reclaiming expired `running` leases.
+pub fn rescue_stuck_sql() -> &'static str {
+    "UPDATE rattle_jobs SET state = CASE WHEN attempt < max_attempts THEN 'retryable' ELSE 'discarded' END, scheduled_at_ns = ?1, lease_until_ns = NULL, last_error = 'lease expired (rescued)' WHERE state = 'running' AND lease_until_ns IS NOT NULL AND lease_until_ns <= ?1 RETURNING id"
+}
+
+#[test]
+fn test_sqlite_escape_and_sql_builders() {
+    assert_eq!(sqlite_escape_str("o'reilly"), "o''reilly");
+    assert_eq!(adapter_name(), "rattle_jobs_sqlite");
+    assert!(schema_sql().contains("rattle_jobs_cron_ticks"));
+    assert!(claim_one_sql().contains("RETURNING"));
+    assert!(complete_fenced_sql().contains("claim_generation"));
+    assert!(rescue_stuck_sql().contains("lease_until_ns"));
+}
