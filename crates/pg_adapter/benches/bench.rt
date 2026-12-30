@@ -1,0 +1,20 @@
+// Copyright 2026 Daniel Morris
+// SPDX-License-Identifier: Apache-2.0
+use rattle_jobs_pg::{adapter_name, pg_complete_fenced_sql, pg_insert_unique_sql, u64_to_pg_bigint};
+use std::time::Instant;
+
+#[partial]
+#[unconfined]
+fn main() {
+    let n: u64 = 50_000;
+    let mut acc: i64 = 0;
+    let t0 = Instant::now();
+    let mut i: u64 = 0;
+    while i < n {
+        acc = acc.wrapping_add(u64_to_pg_bigint(i.wrapping_mul(0x9e37_79b9_7f4a_7c15)));
+        i = i.saturating_add(1);
+    }
+    let ns = (t0.elapsed().as_nanos() as u64) / n;
+    assert!(acc != 0 && adapter_name() == "rattle_jobs_pg" && !pg_insert_unique_sql().is_empty() && !pg_complete_fenced_sql().is_empty());
+    println!("BENCH pg_jobs_bigint_bitcast {}", if ns == 0 { 1 } else { ns });
+}

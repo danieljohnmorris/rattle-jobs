@@ -2,17 +2,25 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Pure-Rattle SQLite adapter for `rattle_jobs` (atomic `UPDATE ... RETURNING` claims,
-//! SQL string escaping, and complete schema/lifecycle SQL statements for any SQLite runner).
+//! AnTT-proved SQL string escaping, and complete schema/lifecycle SQL statements).
 
 use rattle_jobs::{InsertOptions, JobError, valid_max_attempts};
 
 pub const RATTLE_JOBS_SQLITE_SCHEMA_VERSION: u32 = 1;
 
-pub fn adapter_name() -> &'static str { "rattle_jobs_sqlite" }
+#[total]
+pub fn adapter_name() -> &'static str
+    ensures exact { result.now ≡ specs.adapter_name_bytes }
+{ "rattle_jobs_sqlite" }
 
 /// Validate enqueue options against the proved `valid_max_attempts` bounds (`1..=10000`).
-#[partial]
-pub fn validate_insert_options(opts: &InsertOptions) -> Result<(), JobError> {
+#[total]
+pub fn validate_insert_options(opts: &InsertOptions) -> Result<(), JobError>
+    ensures {
+        (specs.valid_max_attempts opts.now.max_attempts ≡ true → result ≡ Ok tt)
+        × (specs.valid_max_attempts opts.now.max_attempts ≡ false → elim result [ Ok _ ↦ ⊥ | Err _ ↦ ⊤ ])
+    }
+{
     if !valid_max_attempts(opts.max_attempts) {
         return Err(JobError::InvalidConfig(String::from("max_attempts must be in 1..=10000")));
     }
@@ -21,8 +29,16 @@ pub fn validate_insert_options(opts: &InsertOptions) -> Result<(), JobError> {
 
 /// Escape single quotes (`'` -> `''`) for safe SQLite string literals.
 /// Preserves valid multi-byte UTF-8 byte-for-byte and rejects embedded NUL bytes.
-#[partial]
-pub fn sqlite_escape_str(s: &str) -> Result<String, JobError> {
+#[total]
+pub fn sqlite_escape_str(s: &str) -> Result<String, JobError>
+    ensures {
+        (specs.has_nul s.now ≡ true → elim result [ Ok _ ↦ ⊥ | Err _ ↦ ⊤ ])
+        × (specs.has_nul s.now ≡ false → elim result [
+            Ok st ↦ specs.IsUtf8 (specs.escape_bytes s.now) × (st ≡ specs.escape_bytes s.now)
+          | Err _ ↦ ¬ (specs.IsUtf8 (specs.escape_bytes s.now))
+        ])
+    }
+{
     let bytes = s.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len().saturating_add(4));
     let mut i: usize = 0;
@@ -30,22 +46,25 @@ pub fn sqlite_escape_str(s: &str) -> Result<String, JobError> {
         let b = bytes[i];
         if b == 0 {
             return Err(JobError::InvalidConfig(String::from("sqlite string literal cannot contain NUL byte")));
-        } else if b == b'\'' {
-            out.push(b'\'');
-            out.push(b'\'');
+        }
+        if b == b'\'' {
+            out.extend_from_slice(&[b'\'', b'\'']);
         } else {
-            out.push(b);
+            out.extend_from_slice(&[b]);
         }
         i = i.saturating_add(1);
     }
-    match core::str::from_utf8(out.as_slice()) {
-        Ok(v) => Ok(String::from(v)),
+    match String::from_utf8(out) {
+        Ok(v) => Ok(v),
         Err(_) => Err(JobError::InvalidConfig(String::from("invalid UTF-8 in sqlite string literal"))),
     }
 }
 
 /// Complete SQLite DDL for `rattle_jobs`, claim index, and `rattle_jobs_cron_ticks`.
-pub fn schema_sql() -> &'static str {
+#[total]
+pub fn schema_sql() -> &'static str
+    ensures exact { result.now ≡ specs.schema_bytes }
+{
     "CREATE TABLE IF NOT EXISTS rattle_jobs (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         kind TEXT NOT NULL,
@@ -76,7 +95,10 @@ pub fn schema_sql() -> &'static str {
 }
 
 /// Build an atomic SQLite `UPDATE ... RETURNING` single-job claim query.
-pub fn claim_one_sql() -> &'static str {
+#[total]
+pub fn claim_one_sql() -> &'static str
+    ensures exact { result.now ≡ specs.claim_one_bytes }
+{
     "UPDATE rattle_jobs
      SET state = 'running',
          attempt = attempt + 1,
@@ -95,27 +117,41 @@ pub fn claim_one_sql() -> &'static str {
 }
 
 /// Build a fenced SQLite completion statement (`claim_generation` guard).
-pub fn complete_fenced_sql() -> &'static str {
+#[total]
+pub fn complete_fenced_sql() -> &'static str
+    ensures exact { result.now ≡ specs.complete_fenced_bytes }
+{
     "UPDATE rattle_jobs SET state = 'completed', lease_until_ns = NULL WHERE id = ?1 AND state = 'running' AND claim_generation = ?2 RETURNING id"
 }
 
 /// Build a SQLite crash-rescue statement reclaiming expired `running` leases.
-pub fn rescue_stuck_sql() -> &'static str {
+#[total]
+pub fn rescue_stuck_sql() -> &'static str
+    ensures exact { result.now ≡ specs.rescue_stuck_bytes }
+{
     "UPDATE rattle_jobs SET state = CASE WHEN attempt < max_attempts THEN 'retryable' ELSE 'discarded' END, scheduled_at_ns = ?1, lease_until_ns = NULL, last_error = 'lease expired (rescued)' WHERE state = 'running' AND lease_until_ns IS NOT NULL AND lease_until_ns <= ?1 RETURNING id"
 }
 
 #[test]
-fn test_sqlite_escape_and_sql_builders() {
+fn test_sqlite_jobs_adapter_name() {
+    assert_eq!(adapter_name(), "rattle_jobs_sqlite");
+}
+
+#[test]
+fn test_sqlite_jobs_escape_quotes_and_utf8() {
     assert_eq!(sqlite_escape_str("o'reilly").unwrap(), "o''reilly");
     assert_eq!(sqlite_escape_str("café").unwrap(), "café");
     assert_eq!(sqlite_escape_str("café's 日本語").unwrap(), "café''s 日本語");
+}
+
+#[test]
+fn test_sqlite_jobs_escape_rejects_nul() {
     assert!(sqlite_escape_str("ab\0cd").is_err());
-    assert_eq!(adapter_name(), "rattle_jobs_sqlite");
-    assert!(schema_sql().contains("rattle_jobs_cron_ticks"));
-    assert!(schema_sql().contains("CHECK (max_attempts BETWEEN 1 AND 10000)"));
-    assert!(claim_one_sql().contains("RETURNING"));
-    assert!(complete_fenced_sql().contains("claim_generation"));
-    assert!(rescue_stuck_sql().contains("lease_until_ns"));
+    assert!(sqlite_escape_str("\0").is_err());
+}
+
+#[test]
+fn test_sqlite_jobs_validate_options() {
     let mut bad = InsertOptions::default();
     bad.max_attempts = 0;
     assert!(validate_insert_options(&bad).is_err());
@@ -123,4 +159,13 @@ fn test_sqlite_escape_and_sql_builders() {
     assert!(validate_insert_options(&bad).is_err());
     let good = InsertOptions::default();
     assert!(validate_insert_options(&good).is_ok());
+}
+
+#[test]
+fn test_sqlite_jobs_sql_statements() {
+    assert!(schema_sql().contains("rattle_jobs_cron_ticks"));
+    assert!(schema_sql().contains("CHECK (max_attempts BETWEEN 1 AND 10000)"));
+    assert!(claim_one_sql().contains("RETURNING"));
+    assert!(complete_fenced_sql().contains("claim_generation"));
+    assert!(rescue_stuck_sql().contains("lease_until_ns"));
 }

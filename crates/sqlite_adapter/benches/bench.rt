@@ -1,0 +1,22 @@
+// Copyright 2026 Daniel Morris
+// SPDX-License-Identifier: Apache-2.0
+use rattle_jobs_sqlite::{adapter_name, claim_one_sql, schema_sql, sqlite_escape_str};
+use std::time::Instant;
+
+#[partial]
+#[unconfined]
+fn main() {
+    let n: u64 = 10_000;
+    let mut acc: u64 = 0;
+    let t0 = Instant::now();
+    let mut i: u64 = 0;
+    while i < n {
+        let s = if (i & 1) == 0 { "o'reilly_payload" } else { "café's_job_args" };
+        let esc = sqlite_escape_str(s).unwrap();
+        acc = acc.wrapping_add(esc.len() as u64);
+        i = i.saturating_add(1);
+    }
+    let ns = (t0.elapsed().as_nanos() as u64) / n;
+    assert!(acc > 150_000 && adapter_name() == "rattle_jobs_sqlite" && !schema_sql().is_empty() && !claim_one_sql().is_empty());
+    println!("BENCH sqlite_jobs_escape {}", if ns == 0 { 1 } else { ns });
+}

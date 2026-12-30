@@ -1,9 +1,9 @@
 [seed]
 name = "rattle_jobs_pg"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2026"
 kind = "lib"
-description = "Live PostgreSQL adapter and fenced worker runner for rattle_jobs built directly on rattle_pg::PgClient (FOR UPDATE SKIP LOCKED)."
+description = "Live PostgreSQL adapter and fenced worker runner for rattle_jobs built directly on rattle_pg::PgClient (FOR UPDATE SKIP LOCKED) with AnTT-proved SQL statements and lossless bigint bitcasts."
 license = "Apache-2.0"
 repository = "https://github.com/danieljohnmorris/rattle-jobs"
 keywords = ["jobs", "postgres", "postgresql", "queue", "async"]
@@ -15,3 +15,6 @@ rattle = "0.1.0"
 rattle_async_core = "^0.8.0"
 rattle_jobs = "^0.2.0"
 rattle_pg = "^0.2.0"
+
+[policy]
+level = "proved"
