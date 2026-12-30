@@ -69,7 +69,9 @@ pub enum JobState {
 
 impl JobState {
     #[total]
-    pub fn as_code(self) -> u8 {
+    pub fn as_code(self) -> u8
+        ensures exact { elim self [ types.Available ↦ result ≡ 0 | types.Scheduled ↦ result ≡ 1 | types.Running ↦ result ≡ 2 | types.Completed ↦ result ≡ 3 | types.Retryable ↦ result ≡ 4 | types.Discarded ↦ result ≡ 5 | types.Cancelled ↦ result ≡ 6 ] }
+    {
         match self {
             JobState::Available => STATE_AVAILABLE,
             JobState::Scheduled => STATE_SCHEDULED,
@@ -81,7 +83,9 @@ impl JobState {
         }
     }
 
-    pub fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str
+        ensures exact { elim self [ types.Available ↦ result.now ≡ specs.avail_prefix | types.Scheduled ↦ result.now ≡ specs.sched_prefix | types.Running ↦ result.now ≡ specs.run_prefix | types.Completed ↦ result.now ≡ specs.comp_prefix | types.Retryable ↦ result.now ≡ specs.retry_prefix | types.Discarded ↦ result.now ≡ specs.disc_prefix | types.Cancelled ↦ result.now ≡ specs.canc_prefix ] }
+    {
         match self {
             JobState::Available => "available",
             JobState::Scheduled => "scheduled",
@@ -94,7 +98,9 @@ impl JobState {
     }
 
     #[total]
-    pub fn is_terminal(self) -> bool {
+    pub fn is_terminal(self) -> bool
+        ensures exact { elim self [ types.Available ↦ result ≡ false | types.Scheduled ↦ result ≡ false | types.Running ↦ result ≡ false | types.Completed ↦ result ≡ true | types.Retryable ↦ result ≡ false | types.Discarded ↦ result ≡ true | types.Cancelled ↦ result ≡ true ] }
+    {
         is_terminal(self.as_code())
     }
 }
@@ -125,7 +131,9 @@ pub struct UniqueOptions {
 }
 
 impl UniqueOptions {
-    pub fn default_for(period_ns: u64) -> UniqueOptions {
+    pub fn default_for(period_ns: u64) -> UniqueOptions
+        ensures { (result.period_ns ≡ period_ns) × (result.by_args ≡ true) × (result.by_queue ≡ true) }
+    {
         UniqueOptions { period_ns, by_args: true, by_queue: true }
     }
 }
@@ -140,7 +148,9 @@ pub struct InsertOptions {
 }
 
 impl InsertOptions {
-    pub fn default() -> InsertOptions {
+    pub fn default() -> InsertOptions
+        ensures { (result.priority ≡ pos 0) × (result.max_attempts ≡ 25) }
+    {
         InsertOptions {
             queue: String::from("default"),
             priority: 0,
@@ -189,7 +199,9 @@ pub struct WorkerStats {
 }
 
 impl WorkerStats {
-    pub fn zero() -> WorkerStats {
+    pub fn zero() -> WorkerStats
+        ensures { (result.claimed ≡ 0) × (result.completed ≡ 0) × (result.retried ≡ 0) × (result.discarded ≡ 0) × (result.snoozed ≡ 0) × (result.cancelled ≡ 0) }
+    {
         WorkerStats { claimed: 0, completed: 0, retried: 0, discarded: 0, snoozed: 0, cancelled: 0 }
     }
 }

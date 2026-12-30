@@ -1,7 +1,9 @@
 -- Copyright 2026 Daniel Morris
 -- SPDX-License-Identifier: Apache-2.0
-from Prim.Native.Nat use ℕ
-from RattleGenerated.Prelude use Bool, true, false, ◌≡◌, ◌<◌, ◌≤◌, ◌+◌, cond, eqb, ltb, ◌&&◌, ◌||◌
+from Prim.Native.Nat use ℕ, zero, suc
+from RattleGenerated.Prelude use Bool, List, [], ◌∷◌, ◌++◌, true, false, length, take, bit_xor, ◌≡◌, ◌<◌, ◌≤◌, ◌+◌, ◌*◌, ◌%◌, ◌/◌, cond, eqb, ltb, ◌&&◌, ◌||◌
+from Rattle.rattle_tls_crypto.specs use sha256
+from native.List use get_or
 
 -- Job lifecycle states:
 -- 0 = Available, 1 = Scheduled, 2 = Running, 3 = Completed,
@@ -64,3 +66,92 @@ is_lease_expired state lease_until_ns now_ns =
     cond (eqb state STATE_RUNNING)
         (cond (ltb now_ns lease_until_ns) false true)
         false
+
+abbrev pub create_table_prefix : List ℕ
+create_table_prefix = 67 ∷ 82 ∷ 69 ∷ 65 ∷ 84 ∷ 69 ∷ 32 ∷ 84 ∷ 65 ∷ 66 ∷ 76 ∷ 69 ∷ []
+
+abbrev pub insert_into_prefix : List ℕ
+insert_into_prefix = 73 ∷ 78 ∷ 83 ∷ 69 ∷ 82 ∷ 84 ∷ 32 ∷ 73 ∷ 78 ∷ 84 ∷ 79 ∷ []
+
+abbrev pub with_picked_prefix : List ℕ
+with_picked_prefix = 87 ∷ 73 ∷ 84 ∷ 72 ∷ 32 ∷ 112 ∷ 105 ∷ 99 ∷ 107 ∷ 101 ∷ 100 ∷ []
+
+abbrev pub update_rattle_prefix : List ℕ
+update_rattle_prefix = 85 ∷ 80 ∷ 68 ∷ 65 ∷ 84 ∷ 69 ∷ 32 ∷ 114 ∷ 97 ∷ 116 ∷ 116 ∷ 108 ∷ 101 ∷ []
+
+abbrev pub mix64_spec : ℕ → ℕ
+mix64_spec x =
+    let a = (x + 11400714819323198485) % 18446744073709551616 in
+    let b = ((bit_xor a (a / 1073741824)) * 13787848793156543929) % 18446744073709551616 in
+    let c = ((bit_xor b (b / 134217728)) * 10723151780598845931) % 18446744073709551616 in
+    bit_xor c (c / 2147483648)
+
+abbrev pub state_name_len : ℕ → ℕ
+state_name_len s =
+    cond (eqb s 0) 9
+        (cond (eqb s 1) 9
+            (cond (eqb s 2) 7
+                (cond (eqb s 3) 9
+                    (cond (eqb s 4) 9
+                        (cond (eqb s 5) 9 9)))))
+
+abbrev pub state_code_eq : ℕ → ℕ → Bool
+state_code_eq a b = eqb a b
+
+abbrev pub avail_prefix : List ℕ
+avail_prefix = 97 ∷ 118 ∷ 97 ∷ 105 ∷ 108 ∷ 97 ∷ 98 ∷ 108 ∷ 101 ∷ []
+
+abbrev pub sched_prefix : List ℕ
+sched_prefix = 115 ∷ 99 ∷ 104 ∷ 101 ∷ 100 ∷ 117 ∷ 108 ∷ 101 ∷ 100 ∷ []
+
+abbrev pub run_prefix : List ℕ
+run_prefix = 114 ∷ 117 ∷ 110 ∷ 110 ∷ 105 ∷ 110 ∷ 103 ∷ []
+
+abbrev pub comp_prefix : List ℕ
+comp_prefix = 99 ∷ 111 ∷ 109 ∷ 112 ∷ 108 ∷ 101 ∷ 116 ∷ 101 ∷ 100 ∷ []
+
+abbrev pub retry_prefix : List ℕ
+retry_prefix = 114 ∷ 101 ∷ 116 ∷ 114 ∷ 121 ∷ 97 ∷ 98 ∷ 108 ∷ 101 ∷ []
+
+abbrev pub disc_prefix : List ℕ
+disc_prefix = 100 ∷ 105 ∷ 115 ∷ 99 ∷ 97 ∷ 114 ∷ 100 ∷ 101 ∷ 100 ∷ []
+
+abbrev pub canc_prefix : List ℕ
+canc_prefix = 99 ∷ 97 ∷ 110 ∷ 99 ∷ 101 ∷ 108 ∷ 108 ∷ 101 ∷ 100 ∷ []
+
+abbrev pub u64_be : ℕ → List ℕ
+u64_be n =
+    ((n / 72057594037927936) % 256)
+    ∷ ((n / 281474976710656) % 256)
+    ∷ ((n / 1099511627776) % 256)
+    ∷ ((n / 4294967296) % 256)
+    ∷ ((n / 16777216) % 256)
+    ∷ ((n / 65536) % 256)
+    ∷ ((n / 256) % 256)
+    ∷ (n % 256)
+    ∷ []
+
+abbrev pub be64_at : List ℕ → ℕ
+be64_at b =
+    get_or b 0 0 * 72057594037927936
+    + get_or b 1 0 * 281474976710656
+    + get_or b 2 0 * 1099511627776
+    + get_or b 3 0 * 4294967296
+    + get_or b 4 0 * 16777216
+    + get_or b 5 0 * 65536
+    + get_or b 6 0 * 256
+    + get_or b 7 0
+
+abbrev pub unique_payload : List ℕ → List ℕ → List ℕ → Bool → Bool → List ℕ
+unique_payload kind queue args_json by_queue by_args =
+    let b0 = ([] ++ u64_be (length kind)) ++ kind in
+    let b1 = cond by_queue (((b0 ++ (1 ∷ [])) ++ u64_be (length queue)) ++ queue) (b0 ++ (0 ∷ [])) in
+    cond by_args (((b1 ++ (1 ∷ [])) ++ u64_be (length args_json)) ++ args_json) (b1 ++ (0 ∷ []))
+
+abbrev pub unique_key_sha256_spec : List ℕ → List ℕ → List ℕ → Bool → Bool → List ℕ
+unique_key_sha256_spec kind queue args_json by_queue by_args =
+    sha256 (unique_payload kind queue args_json by_queue by_args)
+
+abbrev pub unique_key_spec : List ℕ → List ℕ → List ℕ → Bool → Bool → ℕ
+unique_key_spec kind queue args_json by_queue by_args =
+    be64_at (unique_key_sha256_spec kind queue args_json by_queue by_args)

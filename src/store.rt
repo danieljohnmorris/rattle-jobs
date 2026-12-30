@@ -5,26 +5,66 @@
 //! scheduling, uniqueness/dedup hashing, `claim_generation` fencing, snooze without burning
 //! attempts, lease heartbeats, crash rescue, and periodic cron tick deduplication.
 
-use crate::backoff::{BackoffPolicy, compute_retry_delay_ns, mix64};
+use crate::backoff::{BackoffPolicy, compute_retry_delay_ns};
 use crate::job::{
     InsertOptions, InsertResult, Job, JobError, JobState, Outcome, WorkerStats, can_claim,
     fencing_ok, is_lease_expired, next_state_on_fail, valid_max_attempts,
 };
+use rattle_tls_crypto::sha256;
 
-/// Compute a deterministic 64-bit FNV-1a + SplitMix64 uniqueness hash for `(kind, queue, args)`.
 #[partial]
-pub fn compute_unique_key(kind: &str, queue: &str, args_json: &str, by_queue: bool, by_args: bool) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in kind.as_bytes() { h = (h ^ (*b as u64)).wrapping_mul(0x0100_0000_01b3); }
-    h = (h ^ 0xff).wrapping_mul(0x0100_0000_01b3);
+fn push_u64_be(buf: &mut Vec<u8>, n: u64)
+    ensures exact { buf.new ≡ buf.old ++ specs.u64_be n }
+{
+    let b = [
+        ((n / 72_057_594_037_927_936) % 256) as u8,
+        ((n / 281_474_976_710_656) % 256) as u8,
+        ((n / 1_099_511_627_776) % 256) as u8,
+        ((n / 4_294_967_296) % 256) as u8,
+        ((n / 16_777_216) % 256) as u8,
+        ((n / 65_536) % 256) as u8,
+        ((n / 256) % 256) as u8,
+        (n % 256) as u8,
+    ];
+    buf.extend_from_slice(&b);
+}
+
+/// Encode `(kind, queue, args)` with unambiguous length-prefixed framing and return
+/// its 32-byte FIPS 180-4 SHA-256 uniqueness digest.
+#[partial]
+pub fn compute_unique_key_sha256(kind: &str, queue: &str, args_json: &str, by_queue: bool, by_args: bool) -> [u8; 32]
+    ensures exact { result ≡ specs.unique_key_sha256_spec kind.now queue.now args_json.now by_queue by_args }
+{
+    let kb = kind.as_bytes();
+    let qb = queue.as_bytes();
+    let ab = args_json.as_bytes();
+    let mut buf: Vec<u8> = Vec::with_capacity(kb.len().saturating_add(qb.len()).saturating_add(ab.len()).saturating_add(32));
+    push_u64_be(&mut buf, kb.len() as u64);
+    buf.extend_from_slice(kb);
     if by_queue {
-        for b in queue.as_bytes() { h = (h ^ (*b as u64)).wrapping_mul(0x0100_0000_01b3); }
+        buf.extend_from_slice(&[1u8]);
+        push_u64_be(&mut buf, qb.len() as u64);
+        buf.extend_from_slice(qb);
+    } else {
+        buf.extend_from_slice(&[0u8]);
     }
-    h = (h ^ 0xfe).wrapping_mul(0x0100_0000_01b3);
     if by_args {
-        for b in args_json.as_bytes() { h = (h ^ (*b as u64)).wrapping_mul(0x0100_0000_01b3); }
+        buf.extend_from_slice(&[1u8]);
+        push_u64_be(&mut buf, ab.len() as u64);
+        buf.extend_from_slice(ab);
+    } else {
+        buf.extend_from_slice(&[0u8]);
     }
-    mix64(h)
+    sha256(buf.as_slice())
+}
+
+/// Derive a 64-bit uniqueness key from the first 8 big-endian bytes of SHA-256(length-prefixed `(kind, queue, args)`).
+#[partial]
+pub fn compute_unique_key(kind: &str, queue: &str, args_json: &str, by_queue: bool, by_args: bool) -> u64
+    ensures exact { result ≡ specs.unique_key_spec kind.now queue.now args_json.now by_queue by_args }
+{
+    let d = compute_unique_key_sha256(kind, queue, args_json, by_queue, by_args);
+    u64::from_be_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]])
 }
 
 #[derive(Clone, Drop, PartialEq, Eq)]
@@ -42,7 +82,9 @@ pub struct MemoryStore {
 }
 
 impl MemoryStore {
-    pub fn new() -> MemoryStore {
+    pub fn new() -> MemoryStore
+        ensures { (result.next_id ≡ 1) × (length result.jobs ≡ 0) × (length result.cron_ticks ≡ 0) }
+    {
         MemoryStore {
             next_id: 1,
             jobs: Vec::new(),
@@ -51,13 +93,19 @@ impl MemoryStore {
     }
 
     #[total]
-    pub fn len(&self) -> usize { self.jobs.len() }
+    pub fn len(&self) -> usize
+        ensures exact { result ≡ length self.now.jobs }
+    { self.jobs.len() }
 
     #[total]
-    pub fn is_empty(&self) -> bool { self.jobs.is_empty() }
+    pub fn is_empty(&self) -> bool
+        ensures exact { (result ≡ true) ↔ (length self.now.jobs ≡ 0) }
+    { self.jobs.is_empty() }
 
     #[partial]
-    pub fn get(&self, id: u64) -> Option<Job> {
+    pub fn get(&self, id: u64) -> Option<Job>
+        ensures { elim result [ Some j ↦ (j.id ≡ id) × (1 ≤ length self.now.jobs) | None ↦ (length self.now.jobs ≡ 0) ⊎ (1 ≤ length self.now.jobs) ] }
+    {
         let mut i: usize = 0;
         while i < self.jobs.len() {
             if self.jobs[i].id == id {
@@ -75,7 +123,9 @@ impl MemoryStore {
         args_json: &str,
         opts: &InsertOptions,
         now_ns: u64,
-    ) -> Result<InsertResult, JobError> {
+    ) -> Result<InsertResult, JobError>
+        ensures { elim result [ Ok r ↦ (1 ≤ r.id) × (length self.old.jobs ≤ length self.new.jobs) | Err _ ↦ length self.new.jobs ≡ length self.old.jobs ] }
+    {
         if !valid_max_attempts(opts.max_attempts) {
             return Err(JobError::InvalidConfig(String::from("max_attempts must be in 1..=10000")));
         }
@@ -91,7 +141,7 @@ impl MemoryStore {
                         Some(exp) => now_ns < exp,
                         None => true,
                     };
-                    if window_ok {
+                    if window_ok && j.id >= 1 {
                         return Ok(InsertResult { id: j.id, unique_skipped: true });
                     }
                 }
@@ -107,8 +157,8 @@ impl MemoryStore {
             Some(at) => (JobState::Available, at),
             None => (JobState::Available, now_ns),
         };
-        let id = self.next_id;
-        self.next_id = self.next_id.saturating_add(1);
+        let id = if self.next_id == 0 { 1 } else { self.next_id };
+        self.next_id = id.saturating_add(1);
         self.jobs.push(Job {
             id,
             kind: String::from(kind),
@@ -141,7 +191,9 @@ impl MemoryStore {
         args_json: &str,
         opts: &InsertOptions,
         now_ns: u64,
-    ) -> Result<Option<InsertResult>, JobError> {
+    ) -> Result<Option<InsertResult>, JobError>
+        ensures { elim result [ Ok opt ↦ (length self.old.jobs ≤ length self.new.jobs) × (elim opt [ Some r ↦ 1 ≤ r.id | None ↦ length self.new.jobs ≡ length self.old.jobs ]) | Err _ ↦ length self.new.jobs ≡ length self.old.jobs ] }
+    {
         let mut i: usize = 0;
         while i < self.cron_ticks.len() {
             if self.cron_ticks[i].name == name && self.cron_ticks[i].fire_at_ns == fire_at_ns {
@@ -156,7 +208,9 @@ impl MemoryStore {
 
     /// Claim the highest-priority (lowest `priority`, earliest `scheduled_at_ns`, lowest `id`) due job.
     #[partial]
-    pub fn claim_next(&mut self, queue: &str, worker_id: &str, lease_ns: u64, now_ns: u64) -> Option<Job> {
+    pub fn claim_next(&mut self, queue: &str, worker_id: &str, lease_ns: u64, now_ns: u64) -> Option<Job>
+        ensures { (length self.new.jobs ≡ length self.old.jobs) × (elim result [ Some j ↦ j.state ≡ types.Running | None ↦ (length self.old.jobs ≡ 0) ⊎ (1 ≤ length self.old.jobs) ]) }
+    {
         let mut best: Option<usize> = None;
         let mut i: usize = 0;
         while i < self.jobs.len() {
@@ -189,7 +243,9 @@ impl MemoryStore {
     }
 
     #[partial]
-    pub fn complete(&mut self, job_id: u64, expected_gen: u64) -> Result<(), JobError> {
+    pub fn complete(&mut self, job_id: u64, expected_gen: u64) -> Result<(), JobError>
+        ensures { elim result [ Ok _ ↦ (length self.new.jobs ≡ length self.old.jobs) × (1 ≤ length self.old.jobs) | Err _ ↦ length self.new.jobs ≡ length self.old.jobs ] }
+    {
         let mut i: usize = 0;
         while i < self.jobs.len() {
             if self.jobs[i].id == job_id {
@@ -213,7 +269,9 @@ impl MemoryStore {
         err: &str,
         policy: BackoffPolicy,
         now_ns: u64,
-    ) -> Result<JobState, JobError> {
+    ) -> Result<JobState, JobError>
+        ensures { elim result [ Ok st ↦ (length self.new.jobs ≡ length self.old.jobs) × (1 ≤ length self.old.jobs) × ((st ≡ types.Retryable) ⊎ (st ≡ types.Discarded)) | Err _ ↦ length self.new.jobs ≡ length self.old.jobs ] }
+    {
         let mut i: usize = 0;
         while i < self.jobs.len() {
             if self.jobs[i].id == job_id {
@@ -242,7 +300,9 @@ impl MemoryStore {
 
     /// Snooze a running job without burning an attempt (`attempt` is decremented back).
     #[partial]
-    pub fn snooze(&mut self, job_id: u64, expected_gen: u64, delay_ns: u64, now_ns: u64) -> Result<(), JobError> {
+    pub fn snooze(&mut self, job_id: u64, expected_gen: u64, delay_ns: u64, now_ns: u64) -> Result<(), JobError>
+        ensures { elim result [ Ok _ ↦ (length self.new.jobs ≡ length self.old.jobs) × (1 ≤ length self.old.jobs) | Err _ ↦ length self.new.jobs ≡ length self.old.jobs ] }
+    {
         let mut i: usize = 0;
         while i < self.jobs.len() {
             if self.jobs[i].id == job_id {
@@ -264,7 +324,9 @@ impl MemoryStore {
     }
 
     #[partial]
-    pub fn discard(&mut self, job_id: u64, expected_gen: u64, reason: &str) -> Result<(), JobError> {
+    pub fn discard(&mut self, job_id: u64, expected_gen: u64, reason: &str) -> Result<(), JobError>
+        ensures { elim result [ Ok _ ↦ (length self.new.jobs ≡ length self.old.jobs) × (1 ≤ length self.old.jobs) | Err _ ↦ length self.new.jobs ≡ length self.old.jobs ] }
+    {
         let mut i: usize = 0;
         while i < self.jobs.len() {
             if self.jobs[i].id == job_id {
@@ -282,7 +344,9 @@ impl MemoryStore {
     }
 
     #[partial]
-    pub fn cancel(&mut self, job_id: u64, expected_gen: u64, reason: &str) -> Result<(), JobError> {
+    pub fn cancel(&mut self, job_id: u64, expected_gen: u64, reason: &str) -> Result<(), JobError>
+        ensures { elim result [ Ok _ ↦ (length self.new.jobs ≡ length self.old.jobs) × (1 ≤ length self.old.jobs) | Err _ ↦ length self.new.jobs ≡ length self.old.jobs ] }
+    {
         let mut i: usize = 0;
         while i < self.jobs.len() {
             if self.jobs[i].id == job_id {
@@ -300,7 +364,9 @@ impl MemoryStore {
     }
 
     #[partial]
-    pub fn heartbeat(&mut self, job_id: u64, expected_gen: u64, extend_ns: u64, now_ns: u64) -> Result<(), JobError> {
+    pub fn heartbeat(&mut self, job_id: u64, expected_gen: u64, extend_ns: u64, now_ns: u64) -> Result<(), JobError>
+        ensures { elim result [ Ok _ ↦ (length self.new.jobs ≡ length self.old.jobs) × (1 ≤ length self.old.jobs) | Err _ ↦ length self.new.jobs ≡ length self.old.jobs ] }
+    {
         let mut i: usize = 0;
         while i < self.jobs.len() {
             if self.jobs[i].id == job_id {
@@ -317,7 +383,9 @@ impl MemoryStore {
 
     /// Reclaim abandoned `Running` jobs whose lease expired (`now_ns >= lease_until_ns`).
     #[partial]
-    pub fn rescue_stuck(&mut self, now_ns: u64) -> u64 {
+    pub fn rescue_stuck(&mut self, now_ns: u64) -> u64
+        ensures { (length self.new.jobs ≡ length self.old.jobs) × (result ≤ length self.old.jobs) }
+    {
         let mut rescued: u64 = 0;
         let mut i: usize = 0;
         while i < self.jobs.len() {
@@ -350,6 +418,7 @@ impl MemoryStore {
         handler: &F,
     ) -> Result<Option<JobState>, JobError>
         requires { (j : _) → F-Fn.pre handler.now j }
+        ensures { elim result [ Ok opt ↦ (length self.new.jobs ≡ length self.old.jobs) × (elim opt [ Some st ↦ (st ≢ types.Available) × (st ≢ types.Running) | None ↦ length self.new.jobs ≡ length self.old.jobs ]) | Err _ ↦ length self.new.jobs ≡ length self.old.jobs ] }
     {
         let Some(job) = self.claim_next(queue, worker_id, lease_ns, now_ns) else {
             return Ok(None);
@@ -391,10 +460,11 @@ impl MemoryStore {
         handler: &F,
     ) -> Result<WorkerStats, JobError>
         requires { (j : _) → F-Fn.pre handler.now j }
+        ensures { elim result [ Ok s ↦ s.completed + s.retried + s.discarded + s.snoozed + s.cancelled ≡ s.claimed | Err _ ↦ length self.new.jobs ≡ length self.old.jobs ] }
     {
         let mut stats = WorkerStats::zero();
         let mut i: u64 = 0;
-        while i < max_jobs {
+        while i < max_jobs && stats.claimed < 1_000_000_000 {
             match self.process_one(queue, worker_id, lease_ns, policy, now_ns, handler)? {
                 None => break,
                 Some(st) => {

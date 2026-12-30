@@ -5,7 +5,9 @@
 //! and SQLite (`rattle_sqlite` — atomic `UPDATE ... RETURNING`).
 
 /// PostgreSQL schema DDL for `rattle_jobs` and `rattle_jobs_cron_ticks`.
-pub fn pg_schema_sql() -> &'static str {
+pub fn pg_schema_sql() -> &'static str
+    ensures { take 12 result.now ≡ specs.create_table_prefix }
+{
     "CREATE TABLE IF NOT EXISTS rattle_jobs (
         id BIGSERIAL PRIMARY KEY,
         kind TEXT NOT NULL,
@@ -39,14 +41,18 @@ pub fn pg_schema_sql() -> &'static str {
 }
 
 /// PostgreSQL parameterized enqueue statement (`$1..$10`) safe to run inside `PgClient::begin()` tx.
-pub fn pg_insert_sql() -> &'static str {
+pub fn pg_insert_sql() -> &'static str
+    ensures { take 11 result.now ≡ specs.insert_into_prefix }
+{
     "INSERT INTO rattle_jobs (kind, queue, args_json, state, priority, max_attempts, scheduled_at_ns, created_at_ns, unique_key, unique_until_ns)
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
      RETURNING id"
 }
 
 /// PostgreSQL atomic batch claim using `FOR UPDATE SKIP LOCKED` (`$1=queue, $2=now_ns, $3=limit, $4=worker_id, $5=lease_until_ns`).
-pub fn pg_claim_skip_locked_sql() -> &'static str {
+pub fn pg_claim_skip_locked_sql() -> &'static str
+    ensures { take 11 result.now ≡ specs.with_picked_prefix }
+{
     "WITH picked AS (
         SELECT id FROM rattle_jobs
         WHERE queue = $1
@@ -68,7 +74,9 @@ pub fn pg_claim_skip_locked_sql() -> &'static str {
 }
 
 /// SQLite schema DDL for single-node embedded deployments (`rattle_sqlite`).
-pub fn sqlite_schema_sql() -> &'static str {
+pub fn sqlite_schema_sql() -> &'static str
+    ensures { take 12 result.now ≡ specs.create_table_prefix }
+{
     "CREATE TABLE IF NOT EXISTS rattle_jobs (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         kind TEXT NOT NULL,
@@ -99,7 +107,9 @@ pub fn sqlite_schema_sql() -> &'static str {
 }
 
 /// SQLite atomic claim statement using `UPDATE ... RETURNING` (`?1=queue, ?2=now_ns, ?3=worker_id, ?4=lease_until_ns`).
-pub fn sqlite_claim_one_sql() -> &'static str {
+pub fn sqlite_claim_one_sql() -> &'static str
+    ensures { take 13 result.now ≡ specs.update_rattle_prefix }
+{
     "UPDATE rattle_jobs
      SET state = 'running',
          attempt = attempt + 1,

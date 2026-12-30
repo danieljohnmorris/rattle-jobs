@@ -1,12 +1,14 @@
 // Copyright 2026 Daniel Morris
 // SPDX-License-Identifier: Apache-2.0
 
-//! Live PostgreSQL adapter (`PgJobStore`) wired directly onto `rattle_pg::PgClient<S>`,
-//! executing parameterized `rattle_jobs` queries and `FOR UPDATE SKIP LOCKED` batch claims.
+//! Live PostgreSQL adapter (`rattle_jobs_pg`) wired directly onto `rattle_pg::PgClient<S>`,
+//! executing parameterized `rattle_jobs` queries, `FOR UPDATE SKIP LOCKED` batch claims,
+//! fenced heartbeats/retries/snoozes, crash rescue, and a batch worker runner.
 
 use rattle_async_core::traits::{AsyncRead, AsyncWrite};
 use rattle_jobs::{
-    InsertOptions, compute_unique_key, pg_claim_skip_locked_sql, pg_schema_sql, valid_max_attempts,
+    BackoffPolicy, InsertOptions, Outcome, WorkerStats, compute_retry_delay_ns,
+    compute_unique_key, pg_claim_skip_locked_sql, pg_schema_sql, valid_max_attempts,
 };
 use rattle_pg::{PgClient, PgError, PgRow, PgValue};
 
@@ -28,6 +30,42 @@ const PG_UNIQUE_EXISTS_SQL: &'static str =
        AND (unique_until_ns IS NULL OR unique_until_ns > $2)
      LIMIT 1";
 
+/// Typed representation of a row returned by `pg_claim_skip_locked_sql()`.
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct ClaimedPgJob {
+    pub id: i64,
+    pub kind: String,
+    pub queue: String,
+    pub args_json: String,
+    pub attempt: u32,
+    pub max_attempts: u32,
+    pub claim_generation: i64,
+}
+
+impl ClaimedPgJob {
+    /// Decode a `PgRow` returned by `claim_batch` (`id, kind, queue, args_json, attempt, max_attempts, claim_generation`).
+    #[partial]
+    pub fn from_row(row: &PgRow) -> Option<ClaimedPgJob> {
+        let id = row.get_i64(0)?;
+        let kind = String::from(row.get_str(1)?);
+        let queue = String::from(row.get_str(2)?);
+        let args_json = String::from(row.get_str(3)?);
+        let att_i64 = row.get_i64(4)?;
+        let max_i64 = row.get_i64(5)?;
+        if att_i64 < 0 || att_i64 > 2_147_483_647 || max_i64 < 1 || max_i64 > 10_000 { return None; }
+        let claim_generation = row.get_i64(6)?;
+        Some(ClaimedPgJob {
+            id,
+            kind,
+            queue,
+            args_json,
+            attempt: att_i64 as u32,
+            max_attempts: max_i64 as u32,
+            claim_generation,
+        })
+    }
+}
+
 /// Lossless bijective two's-complement conversion from `u64` to PostgreSQL `BIGINT` (`i64`).
 #[total]
 pub fn u64_to_pg_bigint(v: u64) -> i64 {
@@ -40,7 +78,7 @@ pub fn u64_to_pg_bigint(v: u64) -> i64 {
 }
 
 /// Validate enqueue options and build the 10-element parameter list (`$1..$10`)
-/// plus optional uniqueness key (`Some(key_i64)` when `opts.unique` is set).
+/// plus optional SHA-256-derived uniqueness key (`Some(key_i64)` when `opts.unique` is set).
 #[partial]
 pub fn prepare_enqueue_params(
     kind: &str,
@@ -165,6 +203,87 @@ pub async fn complete_fenced<S: AsyncRead + AsyncWrite + Drop>(
     ).await
 }
 
+/// Extend a running job's lease guarded by its `claim_generation` fencing token.
+/// Returns `Ok(true)` if the lease was extended, `Ok(false)` if the claim token was stale.
+#[partial]
+pub async fn heartbeat_fenced<S: AsyncRead + AsyncWrite + Drop>(
+    client: &mut PgClient<S>,
+    job_id: i64,
+    claim_generation: i64,
+    new_lease_until_ns: i64,
+) -> Result<bool, PgError> {
+    let params = [
+        PgValue::Int64(job_id),
+        PgValue::Int64(claim_generation),
+        PgValue::Int64(new_lease_until_ns),
+    ];
+    let rows = client.query_params(
+        "UPDATE rattle_jobs SET lease_until_ns = $3 WHERE id = $1 AND state = 'running' AND claim_generation = $2 RETURNING id",
+        &params,
+    ).await?;
+    Ok(!rows.is_empty())
+}
+
+/// Transition a failed running job to `retryable` (if `attempt < max_attempts`) or `discarded`,
+/// guarded by its `claim_generation` fencing token. Returns the resulting state name or `None` if stale.
+#[partial]
+pub async fn fail_or_discard_fenced<S: AsyncRead + AsyncWrite + Drop>(
+    client: &mut PgClient<S>,
+    job_id: i64,
+    claim_generation: i64,
+    error_msg: &str,
+    next_scheduled_at_ns: i64,
+) -> Result<Option<String>, PgError> {
+    let params = [
+        PgValue::Int64(job_id),
+        PgValue::Int64(claim_generation),
+        PgValue::Text(String::from(error_msg)),
+        PgValue::Int64(next_scheduled_at_ns),
+    ];
+    let rows = client.query_params(
+        "UPDATE rattle_jobs SET state = CASE WHEN attempt < max_attempts THEN 'retryable' ELSE 'discarded' END, scheduled_at_ns = $4, lease_until_ns = NULL, last_error = $3 WHERE id = $1 AND state = 'running' AND claim_generation = $2 RETURNING state",
+        &params,
+    ).await?;
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    Ok(rows[0].get_str(0).map(String::from))
+}
+
+/// Reschedule a running job without burning its attempt counter, guarded by `claim_generation`.
+#[partial]
+pub async fn snooze_fenced<S: AsyncRead + AsyncWrite + Drop>(
+    client: &mut PgClient<S>,
+    job_id: i64,
+    claim_generation: i64,
+    next_scheduled_at_ns: i64,
+) -> Result<bool, PgError> {
+    let params = [
+        PgValue::Int64(job_id),
+        PgValue::Int64(claim_generation),
+        PgValue::Int64(next_scheduled_at_ns),
+    ];
+    let rows = client.query_params(
+        "UPDATE rattle_jobs SET state = 'scheduled', attempt = GREATEST(attempt - 1, 0), snooze_count = snooze_count + 1, scheduled_at_ns = $3, lease_until_ns = NULL WHERE id = $1 AND state = 'running' AND claim_generation = $2 RETURNING id",
+        &params,
+    ).await?;
+    Ok(!rows.is_empty())
+}
+
+/// Cancel a non-terminal job by ID.
+#[partial]
+pub async fn cancel_job<S: AsyncRead + AsyncWrite + Drop>(
+    client: &mut PgClient<S>,
+    job_id: i64,
+) -> Result<bool, PgError> {
+    let params = [PgValue::Int64(job_id)];
+    let rows = client.query_params(
+        "UPDATE rattle_jobs SET state = 'cancelled', lease_until_ns = NULL WHERE id = $1 AND state NOT IN ('completed', 'discarded', 'cancelled') RETURNING id",
+        &params,
+    ).await?;
+    Ok(!rows.is_empty())
+}
+
 /// Reclaim expired `running` leases back to `retryable` (or `discarded` when attempts are exhausted).
 #[partial]
 pub async fn rescue_stuck<S: AsyncRead + AsyncWrite + Drop>(
@@ -176,6 +295,99 @@ pub async fn rescue_stuck<S: AsyncRead + AsyncWrite + Drop>(
         "UPDATE rattle_jobs SET state = CASE WHEN attempt < max_attempts THEN 'retryable' ELSE 'discarded' END, scheduled_at_ns = $1, lease_until_ns = NULL, last_error = 'lease expired (rescued)' WHERE state = 'running' AND lease_until_ns IS NOT NULL AND lease_until_ns <= $1 RETURNING id",
         &params,
     ).await
+}
+
+/// Claim up to `batch_size` due jobs from PostgreSQL (`FOR UPDATE SKIP LOCKED`), run `handler`
+/// on each, and settle every job using fenced completion / retry-with-backoff / snooze / cancel.
+#[partial]
+pub async fn run_pg_worker_batch<S: AsyncRead + AsyncWrite + Drop, F: Fn(&ClaimedPgJob) -> Outcome>(
+    client: &mut PgClient<S>,
+    queue: &str,
+    worker_id: &str,
+    batch_size: i32,
+    lease_ns: i64,
+    backoff: BackoffPolicy,
+    now_ns: i64,
+    handler: &F,
+) -> Result<WorkerStats, PgError>
+    requires { (j : _) → F-Fn.pre handler.now j }
+{
+    let lease_until_ns = now_ns.saturating_add(lease_ns);
+    let rows = claim_batch(client, queue, now_ns, batch_size, worker_id, lease_until_ns).await?;
+    let mut stats = WorkerStats {
+        claimed: 0,
+        completed: 0,
+        retried: 0,
+        discarded: 0,
+        snoozed: 0,
+        cancelled: 0,
+    };
+    let mut i: usize = 0;
+    while i < rows.len() {
+        let Some(job) = ClaimedPgJob::from_row(&rows[i]) else {
+            return Err(PgError::Protocol(String::from("malformed claimed job row")));
+        };
+        stats.claimed = stats.claimed.saturating_add(1);
+        match handler(&job) {
+            Outcome::Ok => {
+                let _ = complete_fenced(client, job.id, job.claim_generation).await?;
+                stats.completed = stats.completed.saturating_add(1);
+            }
+            Outcome::Retry(err_msg) => {
+                let job_id_u64 = if job.id >= 0 { job.id as u64 } else { 0u64 };
+                let delay = compute_retry_delay_ns(backoff, job.attempt, job_id_u64)
+                    .map_err(|_| PgError::Protocol(String::from("invalid backoff policy")))?;
+                let delay_i64 = if delay > 9_223_372_036_854_775_807u64 {
+                    9_223_372_036_854_775_807i64
+                } else {
+                    delay as i64
+                };
+                let next_at = now_ns.saturating_add(delay_i64);
+                let new_state = fail_or_discard_fenced(
+                    client,
+                    job.id,
+                    job.claim_generation,
+                    err_msg.as_str(),
+                    next_at,
+                ).await?;
+                match new_state {
+                    Some(ref s) if s.as_str() == "discarded" => {
+                        stats.discarded = stats.discarded.saturating_add(1);
+                    }
+                    _ => {
+                        stats.retried = stats.retried.saturating_add(1);
+                    }
+                }
+            }
+            Outcome::Discard(err_msg) => {
+                let params = [
+                    PgValue::Int64(job.id),
+                    PgValue::Int64(job.claim_generation),
+                    PgValue::Text(err_msg),
+                ];
+                let _ = client.query_params(
+                    "UPDATE rattle_jobs SET state = 'discarded', lease_until_ns = NULL, last_error = $3 WHERE id = $1 AND state = 'running' AND claim_generation = $2 RETURNING id",
+                    &params,
+                ).await?;
+                stats.discarded = stats.discarded.saturating_add(1);
+            }
+            Outcome::Snooze(delay_ns) => {
+                let delay_i64 = if delay_ns > 9_223_372_036_854_775_807u64 {
+                    9_223_372_036_854_775_807i64
+                } else {
+                    delay_ns as i64
+                };
+                let _ = snooze_fenced(client, job.id, job.claim_generation, now_ns.saturating_add(delay_i64)).await?;
+                stats.snoozed = stats.snoozed.saturating_add(1);
+            }
+            Outcome::Cancel(_) => {
+                let _ = cancel_job(client, job.id).await?;
+                stats.cancelled = stats.cancelled.saturating_add(1);
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    Ok(stats)
 }
 
 #[test]
@@ -202,4 +414,35 @@ fn test_prepare_enqueue_params_unique_and_validation() {
     assert_eq!(plain_ukey, None);
     assert_eq!(plain_params[8], PgValue::Null);
     assert_eq!(plain_params[9], PgValue::Null);
+}
+
+#[test]
+fn test_claimed_pg_job_from_row() {
+    let row = PgRow {
+        columns: vec![
+            String::from("id"),
+            String::from("kind"),
+            String::from("queue"),
+            String::from("args_json"),
+            String::from("attempt"),
+            String::from("max_attempts"),
+            String::from("claim_generation"),
+        ],
+        fields: vec![
+            Some(b"42".to_vec()),
+            Some(b"send_email".to_vec()),
+            Some(b"mail".to_vec()),
+            Some(b"{\"to\":\"a@b.c\"}".to_vec()),
+            Some(b"1".to_vec()),
+            Some(b"5".to_vec()),
+            Some(b"7".to_vec()),
+        ],
+    };
+    let job = ClaimedPgJob::from_row(&row).unwrap();
+    assert_eq!(job.id, 42);
+    assert_eq!(job.kind, "send_email");
+    assert_eq!(job.queue, "mail");
+    assert_eq!(job.attempt, 1);
+    assert_eq!(job.max_attempts, 5);
+    assert_eq!(job.claim_generation, 7);
 }

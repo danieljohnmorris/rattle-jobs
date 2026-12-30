@@ -1,0 +1,22 @@
+-- Copyright 2026 Daniel Morris
+-- SPDX-License-Identifier: Apache-2.0
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use length, ◌≡◌, ◌≤◌, ◌+◌
+from Rattle.std.contracts use string-String-read-Hidden
+from Rattle.rattle_jobs.crate.given use
+    store-impl-MemoryStore-rescue_stuck-given,
+    store-impl-MemoryStore-drain_queue-given
+
+abbrev pub store-impl-MemoryStore-rescue_stuck {𝓁} : store-impl-MemoryStore-rescue_stuck-given {𝓁, _}
+store-impl-MemoryStore-rescue_stuck = record {
+    loop-i = λ now. (now.i ≤ length now.self-initial.old.jobs) × (now.rescued ≤ now.i) × (length now.self.old.jobs ≡ length now.self-initial.old.jobs);
+}
+
+abbrev pub store-impl-MemoryStore-drain_queue {𝓁} : ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ → (G : _) → store-impl-MemoryStore-drain_queue-given {𝓁, _} G
+store-impl-MemoryStore-drain_queue _ = record {
+    loop-i = λ now.
+        (length now.self.old.jobs ≡ length now.self-initial.old.jobs)
+        × (now.stats.completed + now.stats.retried + now.stats.discarded + now.stats.snoozed + now.stats.cancelled ≡ now.stats.claimed);
+}

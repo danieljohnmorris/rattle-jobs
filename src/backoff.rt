@@ -34,7 +34,9 @@ pub enum BackoffPolicy {
 }
 
 impl BackoffPolicy {
-    pub fn default() -> BackoffPolicy {
+    pub fn default() -> BackoffPolicy
+        ensures { elim result [ types.Exponential base_ns max_ns jitter_seed ↦ (base_ns ≡ 1000000000) × (max_ns ≡ 3600000000000) | types.Fixed _ ↦ ⊥ ] }
+    {
         BackoffPolicy::Exponential {
             base_ns: 1_000_000_000,       // 1s
             max_ns: 3_600_000_000_000,    // 1h
@@ -43,7 +45,9 @@ impl BackoffPolicy {
     }
 
     #[partial]
-    pub fn validate(self) -> Result<(), JobError> {
+    pub fn validate(self) -> Result<(), JobError>
+        ensures { elim self [ types.Fixed d ↦ elim result [ Ok _ ↦ specs.valid_fixed_backoff d ≡ true | Err _ ↦ specs.valid_fixed_backoff d ≡ false ] | types.Exponential base_ns max_ns _ ↦ elim result [ Ok _ ↦ specs.valid_exp_backoff base_ns max_ns ≡ true | Err _ ↦ specs.valid_exp_backoff base_ns max_ns ≡ false ] ] }
+    {
         match self {
             BackoffPolicy::Fixed(d) => {
                 if !valid_fixed_backoff(d) {
@@ -63,7 +67,9 @@ impl BackoffPolicy {
 
 /// SplitMix64 mixer for deterministic jitter and uniqueness hashing.
 #[total]
-pub fn mix64(mut x: u64) -> u64 {
+pub fn mix64(mut x: u64) -> u64
+    ensures exact { result ≡ specs.mix64_spec x }
+{
     x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
     x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
@@ -72,7 +78,9 @@ pub fn mix64(mut x: u64) -> u64 {
 
 /// Compute 1-indexed retry delay in nanoseconds, always bounded by `MAX_BACKOFF_NS`.
 #[partial]
-pub fn compute_retry_delay_ns(policy: BackoffPolicy, attempt: u32, job_id: u64) -> Result<u64, JobError> {
+pub fn compute_retry_delay_ns(policy: BackoffPolicy, attempt: u32, job_id: u64) -> Result<u64, JobError>
+    ensures { elim result [ Ok d ↦ d ≤ 31536000000000000 | Err _ ↦ elim policy [ types.Fixed fd ↦ specs.valid_fixed_backoff fd ≡ false | types.Exponential base_ns max_ns _ ↦ specs.valid_exp_backoff base_ns max_ns ≡ false ] ] }
+{
     policy.validate()?;
     let step: u32 = if attempt <= 1 { 0 } else { attempt - 1 };
     match policy {

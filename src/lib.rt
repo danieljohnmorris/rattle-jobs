@@ -25,7 +25,7 @@ pub use sql_adapters::{
     pg_claim_skip_locked_sql, pg_insert_sql, pg_schema_sql, sqlite_claim_one_sql,
     sqlite_schema_sql,
 };
-pub use store::{MemoryStore, compute_unique_key};
+pub use store::{MemoryStore, compute_unique_key, compute_unique_key_sha256};
 
 #[test]
 fn test_job_fsm_and_fencing_laws() {
@@ -177,4 +177,20 @@ fn test_insert_cron_tick_error_does_not_consume_tick() {
     // Subsequent duplicate tick is properly deduplicated
     let dup = store.insert_cron_tick("nightly", 10_000, "cleanup", "{}", &good_opts, 10_000).unwrap();
     assert!(dup.is_none());
+}
+
+#[test]
+fn test_unique_key_sha256_domain_separation() {
+    // Length-prefixed framing prevents boundary-ambiguity collisions ("ab"+"c" != "a"+"bc")
+    let d1 = compute_unique_key_sha256("ab", "c", "{}", true, true);
+    let d2 = compute_unique_key_sha256("a", "bc", "{}", true, true);
+    assert_ne!(d1, d2);
+    let k1 = compute_unique_key("ab", "c", "{}", true, true);
+    let k2 = compute_unique_key("a", "bc", "{}", true, true);
+    assert_ne!(k1, k2);
+    assert_eq!(k1, u64::from_be_bytes([d1[0], d1[1], d1[2], d1[3], d1[4], d1[5], d1[6], d1[7]]));
+    // Flag domain separation: by_queue=false with non-empty queue != by_queue=true with empty queue
+    let f1 = compute_unique_key_sha256("k", "", "{}", true, true);
+    let f2 = compute_unique_key_sha256("k", "ignored", "{}", false, true);
+    assert_ne!(f1, f2);
 }
