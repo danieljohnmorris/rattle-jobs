@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Coming from River / Oban — rattle-jobs v0.2.1</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Newsreader:opsz,wght@6..72,500;6..72,600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<header class="site-header">
+    <div class="header-inner">
+      <a class="logo" href="index.html"><span>rattle-jobs</span><span class="logo-ver">v0.2.1</span></a>
+      <nav class="nav-links">
+        <a href="index.html">Overview</a>
+        <a href="from-river.html" class="current">From River / Oban</a>
+        <a href="index.html#guarantees">AnTT Proofs</a>
+        <a href="https://github.com/danieljohnmorris/rattle-jobs" class="nav-cta">GitHub</a>
+      </nav>
+    </div>
+  </header>
+  <main class="container" style="padding: 3rem 0 4rem;">
+    <h1>Coming from Go <code>River</code> or Elixir <code>Oban</code></h1>
+    <p class="lead"><code>rattle-jobs</code> brings transactional Postgres/SQLite background jobs to Rattle with machine-checked AnTT state transitions and monotonic <code>claim_generation</code> fencing tokens.</p>
+
+    <h2>Concept Mapping</h2>
+    <table class="data-table">
+      <thead>
+        <tr><th>Feature</th><th>Go River / Elixir Oban</th><th><code>rattle-jobs</code></th></tr>
+      </thead>
+      <tbody>
+        <tr><td>Transactional enqueue</td><td><code>client.InsertTx(ctx, tx, args, opts)</code></td><td><code>rattle_jobs_pg</code> inside your <code>rattle_pg</code> transaction</td></tr>
+        <tr><td>Claim query</td><td><code>FOR UPDATE SKIP LOCKED</code></td><td><code>pg_claim_skip_locked_sql</code> / <code>sqlite_claim_one_sql</code></td></tr>
+        <tr><td>Uniqueness / Dedup</td><td>Unique args + period + states</td><td>Length-prefixed SHA-256 <code>compute_unique_key_sha256</code></td></tr>
+        <tr><td>Snooze without burning attempts</td><td><code>river.JobSnooze(d)</code> / <code>{:snooze, s}</code></td><td><code>store.snooze(id, gen, until_ns)</code></td></tr>
+        <tr><td>Stale worker protection</td><td>Lease rescue / attempt guard</td><td>Proved monotonic <code>claim_generation</code> (<code>fencing_ok</code>)</td></tr>
+        <tr><td>Backoff + Jitter</td><td>Built-in retry policy</td><td><code>BackoffPolicy::Fixed</code> / <code>Exponential</code> (365-day cap + full jitter)</td></tr>
+        <tr><td>Zero-DB unit testing</td><td>Oban inline mode</td><td>Built-in <code>MemoryStore</code> + deterministic clock</td></tr>
+      </tbody>
+    </table>
+
+    <h2>What Changes in Rattle</h2>
+    <ul class="ledger">
+      <li><span class="ledger-key">Proved FSM</span><span class="ledger-val"><code>rattle_jobs</code> carries <code>100 A+ ★ full_spec</code> AnTT proofs over terminal states, claim eligibility, retry exhaustion, lease expiry, and fencing tokens (0 axioms, 0 proof holes).</span></li>
+      <li><span class="ledger-key">Pure Rattle core</span><span class="ledger-val">Core queue and SQLite/Postgres adapters have zero C and zero <code>unsafe</code>; plug into <code>rattle_pg</code> for live async Postgres execution.</span></li>
+    </ul>
+  </main>
+
+  <footer class="site-footer">
+    <div class="footer-grid">
+      <div>
+        <a class="footer-brand" href="index.html"><span>rattle-jobs</span></a>
+        <p class="footer-tagline">Transactional job queue. Pure Rattle, zero C, AnTT-proved.</p>
+        <a class="footer-author" href="https://x.com/danielmorris" target="_blank" rel="noopener noreferrer">@danielmorris</a>
+      </div>
+      <div>
+        <div class="footer-heading">Rattle Libraries</div>
+        <div class="footer-lib-grid">
+          <a class="footer-link" href="https://danieljohnmorris.github.io/rattle-async/">rattle-async</a>
+          <a class="footer-link" href="https://danieljohnmorris.github.io/rattle-tls/">rattle-tls</a>
+          <a class="footer-link" href="https://danieljohnmorris.github.io/rattle-pg/">rattle-pg</a>
+          <a class="footer-link" href="https://danieljohnmorris.github.io/rattle-migrate/">rattle-migrate</a>
+          <a class="footer-link active" href="https://danieljohnmorris.github.io/rattle-jobs/">rattle-jobs</a>
+          <a class="footer-link" href="https://danieljohnmorris.github.io/rattle-probe/">rattle-probe</a>
+          <a class="footer-link" href="https://danieljohnmorris.github.io/rattle-prop/">rattle-prop</a>
+          <a class="footer-link" href="https://danieljohnmorris.github.io/rattle-cli/">rattle-cli</a>
+          <a class="footer-link" href="https://danieljohnmorris.github.io/rattle-h2/">rattle-h2</a>
+          <a class="footer-link" href="https://danieljohnmorris.github.io/rattle-web/">rattle-web</a>
+        </div>
+      </div>
+      <div>
+        <div class="footer-heading">Ecosystem</div>
+        <div class="footer-col-list">
+          <a class="footer-link" href="https://maraca.dev">maraca.dev</a>
+          <a class="footer-link" href="https://rattle-lang.org">rattle-lang.org</a>
+          <a class="footer-link" href="https://github.com/danieljohnmorris/rattle-jobs">GitHub</a>
+        </div>
+      </div>
+    </div>
+    <div class="footer-bottom">
+      <span>Apache-2.0 License &middot; Part of the Rattle Verified Stack</span>
+      <a href="https://github.com/danieljohnmorris/rattle-jobs">github.com/danieljohnmorris/rattle-jobs</a>
+    </div>
+  </footer>
+  <script src="app.js"></script>
+</body>
+</html>
