@@ -330,6 +330,27 @@ pub async fn cancel_job<S: AsyncRead + AsyncWrite + Drop>(
     Ok(!rows.is_empty())
 }
 
+/// Emit a PostgreSQL `NOTIFY` signal on `channel` for instant zero-polling worker wakeups.
+#[partial]
+pub async fn notify_queue_wakeup<S: AsyncRead + AsyncWrite + Drop>(
+    client: &mut PgClient<S>,
+    channel: &str,
+    queue: &str,
+) -> Result<(), PgError> {
+    client.notify(channel, queue).await
+}
+
+/// Subscribe to `channel` via `LISTEN` and await the next queue wakeup notification payload.
+#[partial]
+pub async fn wait_for_queue_wakeup<S: AsyncRead + AsyncWrite + Drop>(
+    client: &mut PgClient<S>,
+    channel: &str,
+) -> Result<String, PgError> {
+    client.listen(channel).await?;
+    let n = client.next_notification().await?;
+    Ok(n.payload)
+}
+
 /// Reclaim expired `running` leases back to `retryable` (or `discarded` when attempts are exhausted).
 #[partial]
 pub async fn rescue_stuck<S: AsyncRead + AsyncWrite + Drop>(

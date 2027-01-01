@@ -1,6 +1,6 @@
 [seed]
 name = "rattle_jobs"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2026"
 kind = "lib"
 description = "River/Oban-style transactional background job queue in pure Rattle with built-in backoff, SHA-256 uniqueness dedup, snooze, lease heartbeat, crash rescue, periodic cron tick dedup, and AnTT-proved lifecycle FSM."

@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>rattle-jobs v0.2.1 — AnTT-Proved Transactional Job Queue for Rattle</title>
-  <meta property="og:title" content="rattle-jobs v0.2.1">
+  <title>rattle-jobs v0.3.0 — AnTT-Proved Transactional Job Queue for Rattle</title>
+  <meta property="og:title" content="rattle-jobs v0.3.0">
   <meta property="og:description" content="Pure-Rattle, zero-C River/Oban-style transactional background job queue with AnTT-proved state transitions, fencing tokens, backoff, and Postgres/SQLite adapters.">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -14,7 +14,7 @@
 <body>
 <header class="site-header">
     <div class="header-inner">
-      <a class="logo" href="index.html"><span>rattle-jobs</span><span class="logo-ver">v0.2.1</span></a>
+      <a class="logo" href="index.html"><span>rattle-jobs</span><span class="logo-ver">v0.3.0</span></a>
       <nav class="nav-links">
         <a href="index.html" class="current">Overview</a>
         <a href="#quickstart">Quickstart</a>
@@ -42,7 +42,7 @@
         <ul class="ledger">
           <li><span class="ledger-key">AnTT Kernel</span><span class="ledger-val"><strong>specs/Lib.antt</strong> · <code>full_spec</code> (<code>100 A+</code> core, <code>93.5 A+</code> SQLite, <code>80.5 A</code> PG) · 0 axioms · 0 proof holes</span></li>
           <li><span class="ledger-key">Fencing &amp; Leases</span><span class="ledger-val">Monotonic <code>claim_generation</code> fencing tokens · lease heartbeats · <code>rescue_stuck</code></span></li>
-          <li><span class="ledger-key">Backoff &amp; Cron</span><span class="ledger-val">Fixed + exponential backoff (365-day cap + full jitter) · atomic cron tick dedup</span></li>
+          <li><span class="ledger-key">Backoff &amp; DAGs</span><span class="ledger-val">Proved DAG/batch workflow FSM · fixed/exponential backoff + jitter · cron dedup · PG <code>LISTEN/NOTIFY</code></span></li>
           <li><span class="ledger-key">Storage Backends</span><span class="ledger-val">Zero-dep <code>MemoryStore</code> · PostgreSQL <code>FOR UPDATE SKIP LOCKED</code> · SQLite <code>UPDATE ... RETURNING</code></span></li>
         </ul>
       </div>

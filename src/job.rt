@@ -205,3 +205,37 @@ impl WorkerStats {
         WorkerStats { claimed: 0, completed: 0, retried: 0, discarded: 0, snoozed: 0, cancelled: 0 }
     }
 }
+
+pub const BATCH_PENDING: u8 = 0;
+pub const BATCH_RUNNING: u8 = 1;
+pub const BATCH_COMPLETED: u8 = 2;
+pub const BATCH_FAILED: u8 = 3;
+pub const BATCH_CANCELLED: u8 = 4;
+
+/// Proved DAG / batch workflow aggregate state transition law.
+#[total]
+pub fn batch_next_state(completed: u32, failed: u32, cancelled: u32, total: u32) -> u8
+    requires bounded { (completed ≤ total) × (failed ≤ total) × (cancelled ≤ total) × (total ≤ 1000000) }
+    ensures exact { result ≡ specs.batch_next_state completed failed cancelled total }
+{
+    let settled = completed + failed + cancelled;
+    if total == 0 || settled == 0 {
+        BATCH_PENDING
+    } else if settled < total {
+        BATCH_RUNNING
+    } else if failed > 0 {
+        BATCH_FAILED
+    } else if cancelled > 0 {
+        BATCH_CANCELLED
+    } else {
+        BATCH_COMPLETED
+    }
+}
+
+/// Proved single-fire callback trigger law for DAG / batch workflows.
+#[total]
+pub fn batch_callback_ready(state: u8, dispatched: bool) -> bool
+    ensures exact { result ≡ specs.batch_callback_ready state dispatched }
+{
+    !dispatched && (state == BATCH_COMPLETED || state == BATCH_FAILED || state == BATCH_CANCELLED)
+}

@@ -155,3 +155,30 @@ unique_key_sha256_spec kind queue args_json by_queue by_args =
 abbrev pub unique_key_spec : List ℕ → List ℕ → List ℕ → Bool → Bool → ℕ
 unique_key_spec kind queue args_json by_queue by_args =
     be64_at (unique_key_sha256_spec kind queue args_json by_queue by_args)
+
+-- Batch / DAG workflow lifecycle states:
+-- 0 = Pending, 1 = Running, 2 = Completed, 3 = Failed, 4 = Cancelled
+abbrev pub BATCH_PENDING : ℕ
+BATCH_PENDING = 0
+abbrev pub BATCH_RUNNING : ℕ
+BATCH_RUNNING = 1
+abbrev pub BATCH_COMPLETED : ℕ
+BATCH_COMPLETED = 2
+abbrev pub BATCH_FAILED : ℕ
+BATCH_FAILED = 3
+abbrev pub BATCH_CANCELLED : ℕ
+BATCH_CANCELLED = 4
+
+abbrev pub batch_next_state : ℕ → ℕ → ℕ → ℕ → ℕ
+batch_next_state completed failed cancelled total =
+    let settled = completed + failed + cancelled in
+    cond (eqb total 0) BATCH_PENDING
+        (cond (eqb settled 0) BATCH_PENDING
+            (cond (ltb settled total) BATCH_RUNNING
+                (cond (ltb 0 failed) BATCH_FAILED
+                    (cond (ltb 0 cancelled) BATCH_CANCELLED BATCH_COMPLETED))))
+
+abbrev pub batch_callback_ready : ℕ → Bool → Bool
+batch_callback_ready state dispatched =
+    cond dispatched false
+        (eqb state BATCH_COMPLETED || eqb state BATCH_FAILED || eqb state BATCH_CANCELLED)

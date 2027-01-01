@@ -16,10 +16,11 @@ pub use backoff::{
     valid_fixed_backoff,
 };
 pub use job::{
-    InsertOptions, InsertResult, Job, JobError, JobState, MAX_ATTEMPTS_LIMIT, Outcome,
-    STATE_AVAILABLE, STATE_CANCELLED, STATE_COMPLETED, STATE_DISCARDED, STATE_RETRYABLE,
-    STATE_RUNNING, STATE_SCHEDULED, UniqueOptions, WorkerStats, can_claim, fencing_ok,
-    is_lease_expired, is_terminal, next_state_on_fail, valid_max_attempts,
+    BATCH_CANCELLED, BATCH_COMPLETED, BATCH_FAILED, BATCH_PENDING, BATCH_RUNNING, InsertOptions,
+    InsertResult, Job, JobError, JobState, MAX_ATTEMPTS_LIMIT, Outcome, STATE_AVAILABLE,
+    STATE_CANCELLED, STATE_COMPLETED, STATE_DISCARDED, STATE_RETRYABLE, STATE_RUNNING,
+    STATE_SCHEDULED, UniqueOptions, WorkerStats, batch_callback_ready, batch_next_state, can_claim,
+    fencing_ok, is_lease_expired, is_terminal, next_state_on_fail, valid_max_attempts,
 };
 pub use sql_adapters::{
     pg_claim_skip_locked_sql, pg_insert_sql, pg_schema_sql, sqlite_claim_one_sql,
@@ -46,6 +47,14 @@ fn test_job_fsm_and_fencing_laws() {
     assert!(!fencing_ok(STATE_RUNNING, 6, 7));
     assert!(is_lease_expired(STATE_RUNNING, 50, 50));
     assert!(!is_lease_expired(STATE_RUNNING, 51, 50));
+    assert_eq!(batch_next_state(0, 0, 0, 3), BATCH_PENDING);
+    assert_eq!(batch_next_state(1, 0, 0, 3), BATCH_RUNNING);
+    assert_eq!(batch_next_state(3, 0, 0, 3), BATCH_COMPLETED);
+    assert_eq!(batch_next_state(2, 1, 0, 3), BATCH_FAILED);
+    assert_eq!(batch_next_state(2, 0, 1, 3), BATCH_CANCELLED);
+    assert!(batch_callback_ready(BATCH_COMPLETED, false));
+    assert!(!batch_callback_ready(BATCH_COMPLETED, true));
+    assert!(!batch_callback_ready(BATCH_RUNNING, false));
 }
 
 #[test]
